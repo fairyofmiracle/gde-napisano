@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Где написано? — панель эксперта</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/img/logo-32.png">
+  <link rel="icon" type="image/x-icon" href="/static/img/favicon.ico">
+  <link rel="stylesheet" href="/static/style.css?v=20261128a">
+</head>
+<body class="admin stats-page">
+  <header class="top">
+    <div class="top-inner">
+      <div class="brand"><img class="brand-logo" src="/static/img/logo-64.png" width="28" height="28" alt="" aria-hidden="true"> Где <em>написано?</em> · панель эксперта</div>
+      <a class="admin-link" href="/admin">Операторская</a>
+      <a class="admin-link" href="/gaps">Где не написано?</a>
+      <a class="admin-link" href="/mail">Почта</a>
+      <a class="admin-link" href="/"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg> К чату</a>
+    </div>
+  </header>
+  <section class="panel" id="auth">
+    <h2>Доступ</h2>
+    <div class="row">
+      <input id="token" type="password" placeholder="Токен администратора" autocomplete="off" size="36">
+      <button id="login" type="button">Войти</button>
+      <span id="auth-msg" class="muted"></span>
+    </div>
+  </section>
+  <div id="secured" hidden>
+    <section class="panel">
+      <h2>Панель <em>эксперта</em></h2>
+      <div class="row">
+        <label>Период
+          <select id="days">
+            <option value="7">7 дней</option>
+            <option value="30" selected>30 дней</option>
+            <option value="90">90 дней</option>
+            <option value="0">всё время</option>
+          </select>
+        </label>
+        <label class="stats-check"><input type="checkbox" id="tests" style="width:auto;margin:0 6px 0 0"> учитывать тестовые прогоны</label>
+        <span id="since" class="muted"></span>
+      </div>
+      <div id="kpis" class="kpis"></div>
+      <h3>Исходы вопросов</h3>
+      <div id="shares" class="kpis"></div>
+    </section>
+    <section class="panel">
+      <h2>Заявки в службу качества</h2>
+      <div id="esc-kpis" class="kpis"></div>
+      <h3>Похожие открытые заявки</h3>
+      <p class="muted">Пограничные совпадения с отвеченными заявками: закрыть их тем же ответом можно в <a href="/admin#quality">операторской</a>.</p>
+      <div class="table-wrap"><table><thead><tr><th>Заявка</th><th>Вопрос</th><th>Похожа на</th><th>Совпадение</th></tr></thead><tbody id="similar"></tbody></table></div>
+    </section>
+    <section class="panel">
+      <h2>Где не хватает регламентов</h2>
+      <h3>Темы заявок (группы похожих вопросов, e5)</h3>
+      <div class="table-wrap"><table><thead><tr><th>Тема (первый вопрос группы)</th><th>Заявок</th><th>Ещё в группе</th></tr></thead><tbody id="topics"></tbody></table></div>
+      <h3>Документы, по которым уходят заявки</h3>
+      <p class="muted">Документ лучшего найденного пункта: пункт нашёлся, но на вопрос не ответил.</p>
+      <div class="table-wrap"><table><thead><tr><th>Документ</th><th>Заявок</th></tr></thead><tbody id="gapdocs"></tbody></table></div>
+    </section>
+    <section class="panel">
+      <h2>Что спрашивают</h2>
+      <h3>Самые частые вопросы</h3>
+      <div class="table-wrap"><table><thead><tr><th>Вопрос</th><th>Раз</th><th>Похожие формулировки</th></tr></thead><tbody id="frequent"></tbody></table></div>
+      <h3>Разъяснения эксперта</h3>
+      <div class="table-wrap"><table><thead><tr><th>№</th><th>Вопрос</th><th>Выдано раз</th><th>Последний раз</th></tr></thead><tbody id="faq"></tbody></table></div>
+      <h3>Документы в ответах</h3>
+      <div class="table-wrap"><table><thead><tr><th>Документ</th><th>Пункт</th><th>Ссылок</th></tr></thead><tbody id="popular"></tbody></table></div>
+    </section>
+  </div>
+  <script src="/static/stats.js?v=20261207b"></script>
+</body>
+</html>
