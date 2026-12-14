@@ -7,12 +7,23 @@ import logging
 import sys
 
 from bot.api import DocagentClient
+from bot.formatting import split_message, to_telegram_html, to_telegram_plain
 from bot.limiter import UserRateLimiter
 from bot.service import MSG_DENIED, BotService
 from bot.settings import BotSettings
 from bot.transcribe import make_transcriber
 
+
 log = logging.getLogger("bot")
+
+
+async def send_telegram(fn, text: str, **kwargs):
+    """Сначала HTML из markdown, при отказе Telegram — очищенный обычный текст."""
+    try:
+        return await fn(to_telegram_html(text), parse_mode="HTML", **kwargs)
+    except Exception as e:
+        log.info("HTML не принят Telegram (%s), отправляю обычный текст", type(e).__name__)
+        return await fn(to_telegram_plain(text), **kwargs)
 
 
 def build_dispatcher(service: BotService):
@@ -35,7 +46,7 @@ def build_dispatcher(service: BotService):
             if buttons:
                 markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=d)]
                                                                for t, d in buttons])
-            await message.answer(text, reply_markup=markup)
+            await send_telegram(message.answer, text, reply_markup=markup)
 
         def _markup(buttons):
             if not buttons:
@@ -44,11 +55,11 @@ def build_dispatcher(service: BotService):
                                                          for t, d in buttons])
 
         async def send(text: str):
-            return await message.answer(text)
+            return await send_telegram(message.answer, text)
 
         async def edit(sent, text: str, buttons=None) -> bool:
             try:
-                await sent.edit_text(text, reply_markup=_markup(buttons))
+                await send_telegram(sent.edit_text, text, reply_markup=_markup(buttons))
                 return True
             except Exception as e:  # «message is not modified», лимит правок и т. п.: итог отправится новым сообщением
                 log.info("правка сообщения не удалась: %s", type(e).__name__)
@@ -85,9 +96,9 @@ def build_dispatcher(service: BotService):
     async def start(message: Message) -> None:
         user_id = message.from_user.id if message.from_user else 0
         if not service.allowed(user_id):
-            await message.answer(MSG_DENIED)
+            await send_telegram(message.answer, MSG_DENIED)
             return
-        await message.answer(service.welcome())
+        await send_telegram(message.answer, service.welcome())
 
     @router.message(F.voice | F.audio)
     async def voice(message: Message, bot: Bot) -> None:
@@ -116,10 +127,37 @@ async def _idle_watcher(service: BotService) -> None:
             await service.unload_if_idle()
 
 
+async def _notify_watcher(service: BotService, bot, interval: int) -> None:
+    """Раз в interval секунд: ответила ли служба качества на вопросы из Telegram. Ответ уходит автору в личный чат."""
+    from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+
+    async def send(user_id: int, text: str) -> str:
+        try:
+            for part in split_message(text):
+                await send_telegram(lambda t, **kw: bot.send_message(user_id, t, **kw), part)
+            return "ok"
+        except (TelegramForbiddenError, TelegramBadRequest) as e:
+            log.warning("ответ службы качества не доставлен (%s): повторять не буду", type(e).__name__)
+            return "permanent"
+        except Exception as e:
+            log.info("ответ службы качества не доставлен (%s): попробую позже", type(e).__name__)
+            return "transient"
+
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            n = await service.deliver_notifications(send)
+            if n:
+                log.info("ответов службы качества обработано: %d", n)
+        except Exception as e:
+            log.info("проверка ответов службы качества не удалась: %s", type(e).__name__)
+
+
 async def run(settings: BotSettings) -> None:
     from aiogram import Bot
 
-    api = DocagentClient(settings.docagent_url, settings.request_timeout)
+    api = DocagentClient(settings.docagent_url, settings.request_timeout,
+                         admin_token=settings.admin_token.get_secret_value().strip())
     service = BotService(settings, api, make_transcriber(settings), UserRateLimiter(settings.rate_limit_per_minute))
     if not settings.allowed_users and not settings.telegram_open:
         log.warning("TELEGRAM_ALLOWED_USERS пуст и TELEGRAM_OPEN=false: бот никому не отвечает")
@@ -127,11 +165,15 @@ async def run(settings: BotSettings) -> None:
         log.warning("TELEGRAM_OPEN=true: бот отвечает любому пользователю Telegram")
     bot = Bot(settings.token)
     watcher = asyncio.create_task(_idle_watcher(service))
+    notifier = (asyncio.create_task(_notify_watcher(service, bot, settings.notify_interval))
+                if settings.notify_interval > 0 and settings.admin_token.get_secret_value().strip() else None)
     try:
         log.info("бот запущен, распознавание: %s", settings.transcriber)
         await build_dispatcher(service).start_polling(bot, allowed_updates=["message", "callback_query"])
     finally:
         watcher.cancel()
+        if notifier:
+            notifier.cancel()
         await api.close()
         await bot.session.close()
 

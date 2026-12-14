@@ -23,6 +23,10 @@ class BotSettings(BaseSettings):
     # Публичная ссылка на веб-чат для приветствия (/start). Пример: https://docs.example.ru
     web_public_url: str = ""
 
+    # Токен админки приложения: бот спрашивает у него, ответила ли служба качества (тот же ADMIN_TOKEN из .env)
+    admin_token: SecretStr = Field(default=SecretStr(""), repr=False, validation_alias=AliasChoices("ADMIN_TOKEN"))
+    notify_interval: int = 20  # как часто проверять ответы службы качества, секунд (0 = не проверять)
+
     # Адрес приложения docagent (поиск и ответ делает оно, модели в бот не грузятся)
     docagent_url: str = "http://localhost:8000"
     request_timeout: float = 180.0

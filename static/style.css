@@ -752,5 +752,8 @@ tbody tr:hover td { background: rgba(210, 220, 229, .04); }
 .msg.live .live-group + .live-group { margin-top: .6rem; }
 .msg.live .live-scope { font-weight: 600; margin-bottom: .2rem; }
 .msg.live .live-item { opacity: .92; }
+.msg.live .live-preview { opacity: .75; }
+.msg.live .live-preview-title { color: var(--muted); font-weight: 500; }
+.msg.live .live-preview-quote { color: var(--muted); font-size: .9em; margin-top: .15rem; }
 .msg.live .live-draft:not(:empty) { margin-top: .5rem; color: var(--text); }
 @media (prefers-reduced-motion: reduce) { .msg.live .live-status::after { animation: none; content: "..."; } }

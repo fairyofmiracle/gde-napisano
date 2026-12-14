@@ -1,5 +1,11 @@
-"""Ответ docagent в виде обычного текста для Telegram: ответ, источники, ответственный. Без разметки и эмодзи."""
+"""Ответ docagent в текст для Telegram: ответ, источники, ответственный. Без эмодзи.
+
+Ход расследования в сообщение не попадает: в чате только итог. Markdown модели переводится в HTML Telegram или очищается до обычного текста.
+"""
 from __future__ import annotations
+
+import html
+import re
 
 TG_LIMIT = 4096
 _QUOTE_MAX = 400
@@ -140,7 +146,7 @@ def format_answer(data: dict, base_url: str = "") -> str:
         parts.append(_escalation(data.get("escalation")))
         if not data.get("escalation"):
             parts.append(_owner_line(data.get("owner")))
-    parts.append(investigation_brief(data.get("investigation")))
+    # блок «Ход работы» в Telegram не отправляем: пользователь видит только итог
     return "\n\n".join(p for p in parts if p)
 
 
@@ -160,3 +166,55 @@ def split_message(text: str, limit: int = TG_LIMIT - 96) -> list[str]:
     if rest:
         out.append(rest)
     return out
+
+
+_CODE_RE = re.compile(r"`([^`]+)`")
+_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
+_UL_RE = re.compile(r"^(\s*)[-*+]\s+(.+)$")
+_OL_RE = re.compile(r"^(\s*)\d+[.)]\s+(.+)$")
+
+
+def _structure_markdown(text: str) -> str:
+    """Заголовки # и списки - / 1. приводятся к виду, удобному для Telegram."""
+    lines: list[str] = []
+    for line in (text or "").splitlines():
+        m = _HEADING_RE.match(line)
+        if m:
+            lines.append(f"**{m.group(2).strip()}**")
+            continue
+        m = _UL_RE.match(line)
+        if m:
+            lines.append(f"{m.group(1)}• {m.group(2)}")
+            continue
+        m = _OL_RE.match(line)
+        if m:
+            lines.append(f"{m.group(1)}• {m.group(2)}")
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def to_telegram_plain(text: str) -> str:
+    """Убирает markdown, оставляя обычный текст без тегов."""
+    structured = _structure_markdown(text)
+    structured = _CODE_RE.sub(r"\1", structured)
+    structured = _BOLD_RE.sub(r"\1", structured)
+    return structured
+
+
+def to_telegram_html(text: str) -> str:
+    """Экранирует HTML и переводит markdown в теги Telegram: ** → <b>, ` → <code>, # → <b>, списки → «• »."""
+    structured = _structure_markdown(text)
+    placeholders: list[str] = []
+
+    def _hold_code(m: re.Match[str]) -> str:
+        placeholders.append(html.escape(m.group(1), quote=False))
+        return f"\x00C{len(placeholders) - 1}\x00"
+
+    held = _CODE_RE.sub(_hold_code, structured)
+    escaped = html.escape(held, quote=False)
+    escaped = _BOLD_RE.sub(lambda m: f"<b>{m.group(1)}</b>", escaped)
+    for i, code in enumerate(placeholders):
+        escaped = escaped.replace(f"\x00C{i}\x00", f"<code>{code}</code>")
+    return escaped

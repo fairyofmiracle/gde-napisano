@@ -31,6 +31,7 @@ REASONS = {
     "conflict": "найденные пункты противоречат друг другу",
     "verifier": "проверяющий агент не подтвердил ответ по найденным пунктам",
     "manual": "сотрудник попросил передать вопрос в службу качества",
+    "partial": "регламенты отвечают только на часть вопроса сотрудника, на эту часть ответа в них нет",
 }
 SUBJECT_TAG = re.compile(r"\[ГН-(\d+)\]")
 _FINAL_TAG = re.compile(r"^\s*(?:финальный\s+)?ответ\s*[.:]\s*", re.I)
@@ -53,7 +54,7 @@ class EscalationService:
     # --- создание ----------------------------------------------------------------------
     def create(self, question: str, reason: str, found: list[dict] | None = None, *, user_email: str = "",
                user_name: str = "", division: str = "", division_name: str = "", answer_id: str = "",
-               session_id: str = "") -> dict:
+               session_id: str = "", detail: str = "") -> dict:
         s = self.settings
         norm = normalize(question)
         user_email = (user_email or s.demo_user_email).strip()
@@ -74,7 +75,7 @@ class EscalationService:
             (answer_id, session_id, question, norm, reason, division, json.dumps(found, ensure_ascii=False),
              user_email, user_name, s.quality_email))
         esc_id = int(cur.lastrowid)
-        msg = self.build_message(esc_id, question, reason, found, user_email, user_name, division_name)
+        msg = self.build_message(esc_id, question, reason, found, user_email, user_name, division_name, detail)
         delivery, path = self._deliver(esc_id, msg)
         self.db.execute("UPDATE escalations SET message_id=?, delivery=?, eml_path=? WHERE id=?",
                         (msg["Message-ID"], delivery, path, esc_id))
@@ -83,7 +84,7 @@ class EscalationService:
         return self._public(self.get(esc_id))
 
     def build_message(self, esc_id: int, question: str, reason: str, found: list[dict], user_email: str,
-                      user_name: str, division_name: str = "") -> EmailMessage:
+                      user_name: str, division_name: str = "", detail: str = "") -> EmailMessage:
         s = self.settings
         msg = EmailMessage()
         short = " ".join(question.split())
@@ -105,6 +106,8 @@ class EscalationService:
             f"Вопрос: {question}",
             f"Сотрудник: {user_name} <{user_email}>" if user_email else f"Сотрудник: {user_name}",
         ]
+        if detail:
+            lines.append(f"Полный вопрос сотрудника: {detail}")
         if division_name:
             lines.append(f"Подразделение: {division_name}")
         lines.append(f"Причина: {REASONS.get(reason, reason)}")
@@ -191,7 +194,24 @@ class EscalationService:
                 "reason_text": REASONS.get(r["reason"], r["reason"]), "division": r["division"],
                 "to": r["to_email"], "cc": r["user_email"], "delivery": r["delivery"], "eml": r["eml_path"],
                 "status": r["status"], "expert_answer": r["expert_answer"], "answered_at": r["answered_at"],
-                "faq_id": r["faq_id"], "found": json.loads(r["found"] or "[]"), "duplicate": duplicate}
+                "faq_id": r["faq_id"], "found": json.loads(r["found"] or "[]"), "duplicate": duplicate,
+                "closed_by": r["closed_by"] if "closed_by" in r.keys() else None}
+
+    # --- уведомление автора вопроса об ответе службы качества ---------------------------
+    def pending_notifications(self, prefix: str, limit: int = 20) -> list[dict]:
+        """Готовые финальные ответы, о которых автору (сессия с префиксом web- или tg-) ещё не сообщили."""
+        rows = self.db.query(
+            "SELECT id, session_id, question, expert_answer, answered_at FROM escalations "
+            "WHERE status='answered' AND notified_at IS NULL AND substr(session_id, 1, ?) = ? ORDER BY id LIMIT ?",
+            (len(prefix), prefix, limit))
+        return [{"id": r["id"], "session_id": r["session_id"], "question": r["question"],
+                 "answer": r["expert_answer"], "answered_at": r["answered_at"],
+                 "text": notice_text(r["id"], r["question"], r["expert_answer"])} for r in rows]
+
+    def mark_notified(self, esc_id: int) -> bool:
+        cur = self.db.execute("UPDATE escalations SET notified_at=datetime('now') WHERE id=? AND notified_at IS NULL",
+                              (esc_id,))
+        return cur.rowcount > 0
 
     # --- ответ эксперта ----------------------------------------------------------------
     def answer(self, esc_id: int, text: str, expert: str = "", final: bool | None = None) -> dict:
@@ -216,7 +236,89 @@ class EscalationService:
                         "answered_at=datetime('now'), faq_id=? WHERE id=?", (body, expert, faq_id, esc_id))
         self.db.execute("INSERT INTO events(kind, detail) VALUES('expert_answer', ?)",
                         (json.dumps({"id": esc_id, "faq_id": faq_id}),))
-        return {"id": esc_id, "final": True, "faq_id": faq_id}
+        similar = self.resolve_similar(esc_id, faq_id, body, expert)
+        return {"id": esc_id, "final": True, "faq_id": faq_id, **similar}
+
+    # --- похожие открытые заявки ---------------------------------------------------------
+    def find_similar(self, esc_id: int, faq_id: int | None = None) -> list[dict]:
+        """Открытые заявки, похожие на заявку esc_id (по её разъяснению, тем же механизмом, что база
+        разъяснений). Ничего не меняет. level: close — надёжно тот же вопрос, suggest — пограничный."""
+        r = self.get(esc_id)
+        if r is None:
+            raise KeyError(esc_id)
+        faq_id = faq_id or r["faq_id"]
+        if not faq_id or self.faq is None:
+            return []
+        frow = self.db.query("SELECT division FROM faq WHERE id=?", (faq_id,))
+        fdiv = frow[0]["division"] if frow else ""
+        lim = max(1, int(getattr(self.settings, "similar_max_open", 300) or 300))
+        out = []
+        for o in self.db.query("SELECT id, question, division, session_id, created_at FROM escalations "
+                               "WHERE status='open' AND id<>? ORDER BY id DESC LIMIT ?", (esc_id, lim)):
+            if fdiv and o["division"] and o["division"] != fdiv:
+                continue
+            m = self.faq.match_question(o["question"], int(faq_id))
+            if m["level"]:
+                out.append({"id": o["id"], "question": o["question"], "created_at": o["created_at"],
+                            "channel": (o["session_id"] or "").split("-", 1)[0], **m})
+        return sorted(out, key=lambda x: (x["level"] != "close", -(x["rerank"] or 0), -x["similarity"]))
+
+    def close_with(self, source_id: int, target_id: int) -> bool:
+        """Закрыть открытую заявку target_id ответом эксперта на заявку source_id. Автор получит
+        уведомление тем же способом, что и на свою заявку (веб или Telegram)."""
+        src = self.get(source_id)
+        if src is None or src["status"] != "answered" or not src["expert_answer"]:
+            raise EscalationError("У исходной заявки нет финального ответа эксперта")
+        cur = self.db.execute(
+            "UPDATE escalations SET status='answered', expert_answer=?, expert_from=?, answered_at=datetime('now'), "
+            "faq_id=?, closed_by=? WHERE id=? AND status='open'",
+            (src["expert_answer"], src["expert_from"], src["faq_id"], source_id, target_id))
+        if cur.rowcount <= 0:
+            return False
+        self.db.execute("UPDATE similar_escalations SET status='closed', decided_at=datetime('now') "
+                        "WHERE similar_id=? AND status='pending'", (target_id,))
+        self.db.execute("INSERT INTO events(kind, detail) VALUES('similar_closed', ?)",
+                        (json.dumps({"id": target_id, "by": source_id, "faq_id": src["faq_id"]}),))
+        return True
+
+    def resolve_similar(self, esc_id: int, faq_id: int, body: str = "", expert: str = "") -> dict:
+        """После финального ответа: надёжно совпавшие открытые заявки закрыть этим ответом,
+        пограничные сохранить как «похожие» для эксперта."""
+        closed, suggested = [], []
+        try:
+            found = self.find_similar(esc_id, faq_id)
+        except Exception as e:  # noqa: BLE001 — поиск похожих не должен мешать сохранить ответ
+            log.warning("похожие заявки не найдены: %s", type(e).__name__)
+            return {"similar_closed": [], "similar_suggested": [], "similar_error": True}
+        auto = bool(getattr(self.settings, "similar_autoclose", True))
+        for f in found:
+            if f["level"] == "close" and auto and self.close_with(esc_id, f["id"]):
+                closed.append(f["id"])
+                continue
+            self.db.execute(
+                "INSERT OR IGNORE INTO similar_escalations(source_id, similar_id, similarity, rerank, entities_agree) "
+                "VALUES(?,?,?,?,?)", (esc_id, f["id"], f["similarity"], f["rerank"], int(bool(f["entities_agree"]))))
+            suggested.append(f["id"])
+        return {"similar_closed": closed, "similar_suggested": suggested}
+
+    def similar_pending(self, source_id: int | None = None, limit: int = 200) -> list[dict]:
+        """Пограничные похожие заявки, ждущие решения эксперта (заявка-кандидат ещё открыта)."""
+        sql = ("SELECT s.id AS sid, s.source_id, s.similar_id, s.similarity, s.rerank, s.entities_agree, s.created_at, "
+               "src.question AS source_question, src.expert_answer AS answer, o.question AS question, "
+               "o.created_at AS question_at FROM similar_escalations s "
+               "JOIN escalations src ON src.id=s.source_id JOIN escalations o ON o.id=s.similar_id "
+               "WHERE s.status='pending' AND o.status='open'")
+        params: tuple = ()
+        if source_id is not None:
+            sql += " AND s.source_id=?"
+            params = (source_id,)
+        sql += " ORDER BY s.id DESC LIMIT ?"
+        return [dict(r) for r in self.db.query(sql, params + (limit,))]
+
+    def dismiss_similar(self, source_id: int, target_id: int) -> bool:
+        cur = self.db.execute("UPDATE similar_escalations SET status='dismissed', decided_at=datetime('now') "
+                              "WHERE source_id=? AND similar_id=? AND status='pending'", (source_id, target_id))
+        return cur.rowcount > 0
 
     def import_eml(self, raw: bytes) -> dict:
         """Письмо-ответ эксперта (.eml). Заявку ищем по [ГН-n] в теме или по In-Reply-To."""
@@ -269,6 +371,13 @@ class EscalationService:
             except Exception:  # соединение уже закрыто
                 pass
         return {"processed": done, "skipped": skipped}
+
+
+def notice_text(esc_id: int, question: str, answer: str) -> str:
+    q = " ".join((question or "").split())
+    if len(q) > 160:
+        q = q[:157].rstrip() + "…"
+    return f"Ответ службы качества по вашему вопросу «{q}» (заявка ГН-{esc_id}):\n\n{(answer or '').strip()}"
 
 
 def capitalize_first(text: str) -> str:

@@ -11,6 +11,7 @@ from app.boxes import BoxDirectory
 from app.db import Database
 from app.escalation import EscalationService
 from app.faq import FAQ
+from app.synonyms import Synonyms
 from app.glossary import Glossary
 from app.index.bm25 import BM25Index
 from app.index.indexer import Indexer
@@ -43,6 +44,7 @@ class Services:
     faq: FAQ = None
     escalations: EscalationService = None
     assistant: Assistant = None
+    websessions: object = None
 
     def close(self) -> None:
         close_llm = getattr(self.llm, "close", None)
@@ -69,8 +71,13 @@ def build_services(settings, llm=None, embedder=None, reranker=None, rng: random
     answers = AnswerService(settings, searcher, llm, memory, boxes, rng)
     limiter = RateLimiter(settings.rate_limit_per_minute, settings.redis_url)
     glossary = Glossary.load(settings.glossary_tsv)
-    faq = FAQ(db, settings, embedder)
+    synonyms = Synonyms(settings.synonyms_file)
+    searcher.synonyms = synonyms
+    answers.synonyms = synonyms
+    faq = FAQ(db, settings, embedder, reranker, llm, synonyms)
     escalations = EscalationService(settings, db, faq)
     assistant = Assistant(settings, db, boxes, searcher, answers, memory, glossary, faq, escalations)
+    from app.websession import WebSessions
+
     return Services(settings, db, boxes, embedder, reranker, store, bm25, indexer, memory, llm, searcher, answers,
-                    limiter, glossary, faq, escalations, assistant)
+                    limiter, glossary, faq, escalations, assistant, WebSessions(db))

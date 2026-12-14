@@ -127,6 +127,14 @@ CREATE TABLE IF NOT EXISTS faq (
     last_hit_at TEXT,
     active INTEGER NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS faq_variants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    faq_id INTEGER NOT NULL REFERENCES faq(id) ON DELETE CASCADE,
+    text TEXT NOT NULL,
+    q_vec BLOB,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS faq_variants_faq ON faq_variants(faq_id);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL DEFAULT (datetime('now')),
@@ -163,6 +171,31 @@ class Database:
             if ccols and "label" not in ccols:
                 # метка для отображения (подпункты списков); на point_id не влияет
                 self.conn.execute("ALTER TABLE clauses ADD COLUMN label TEXT NOT NULL DEFAULT ''")
+            scols = {r["name"] for r in self.conn.execute("PRAGMA table_info(sessions)")}
+            # память диалога: прошлый вопрос и начало ответа, чтобы понять «а кому его отправляют?»
+            for col, ddl in (("last_question", "TEXT NOT NULL DEFAULT ''"), ("last_answer", "TEXT NOT NULL DEFAULT ''"),
+                             ("last_at", "TEXT NOT NULL DEFAULT ''")):
+                if scols and col not in scols:
+                    self.conn.execute(f"ALTER TABLE sessions ADD COLUMN {col} {ddl}")
+            ecols = {r["name"] for r in self.conn.execute("PRAGMA table_info(escalations)")}
+            if ecols and "notified_at" not in ecols:
+                # когда автору вопроса сообщили ответ службы качества; уже готовые ответы не рассылаем задним числом
+                self.conn.execute("ALTER TABLE escalations ADD COLUMN notified_at TEXT")
+                self.conn.execute("UPDATE escalations SET notified_at=datetime('now') WHERE status='answered'")
+            if ecols and "closed_by" not in ecols:
+                # заявка закрыта ответом эксперта на другую, похожую заявку (номер той заявки)
+                self.conn.execute("ALTER TABLE escalations ADD COLUMN closed_by INTEGER")
+            # с какого дня ведётся учёт похожих заявок (для панели эксперта: «данные с …»)
+            self.conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('similar_logging_since', date('now'))")
+            # похожие открытые заявки, которые эксперт может закрыть тем же ответом
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS similar_escalations ("
+                " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " created_at TEXT NOT NULL DEFAULT (datetime('now')),"
+                " source_id INTEGER NOT NULL, similar_id INTEGER NOT NULL,"
+                " similarity REAL NOT NULL DEFAULT 0, rerank REAL, entities_agree INTEGER NOT NULL DEFAULT 0,"
+                " status TEXT NOT NULL DEFAULT 'pending', decided_at TEXT,"
+                " UNIQUE(source_id, similar_id))")
             cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(feedback)")}
             if "client" not in cols:
                 self.conn.execute("ALTER TABLE feedback ADD COLUMN client TEXT NOT NULL DEFAULT ''")

@@ -75,7 +75,7 @@ class _LiveMessage:
                     await self.reply.typing()
                 except Exception:
                     pass
-                await asyncio.sleep(4.5)
+                await asyncio.sleep(4)
         except asyncio.CancelledError:
             pass
 
@@ -124,6 +124,26 @@ class BotService:
         if chat_type == "private":
             return True
         return chat_id in self.settings.allowed_chats
+
+    async def deliver_notifications(self, send: Callable[[int, str], Awaitable[str]]) -> int:
+        """Ответы службы качества на вопросы из Telegram → автору в личный чат. send(user_id, text) возвращает
+        "ok", "permanent" (чат недоступен: повторять нет смысла) или "transient" (попробуем позже).
+        Возвращает число отмеченных ответов."""
+        done = 0
+        for it in await self.api.pending_notifications():
+            sid = str(it.get("session_id") or "")
+            try:
+                user_id = int(sid[3:]) if sid.startswith("tg-") else 0
+            except ValueError:
+                user_id = 0
+            if user_id <= 0 or not self.allowed(user_id):
+                result = "permanent"  # сессия не из Telegram или человека нет в списке доступа: не отправляем
+            else:
+                result = await send(user_id, str(it.get("text") or ""))
+            if result in ("ok", "permanent"):
+                await self.api.ack_notification(int(it["id"]))
+                done += 1
+        return done
 
     async def handle_text(self, user_id: int, text: str, reply: Reply) -> None:
         if not self.allowed(user_id):

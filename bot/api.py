@@ -18,8 +18,29 @@ class RateLimited(ApiError):
 
 
 class DocagentClient:
-    def __init__(self, base_url: str, timeout: float = 180.0, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(self, base_url: str, timeout: float = 180.0, transport: httpx.AsyncBaseTransport | None = None,
+                 admin_token: str = "") -> None:
         self._http = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=timeout, transport=transport)
+        self._admin = {"X-Admin-Token": admin_token} if admin_token else {}
+
+    async def pending_notifications(self) -> list[dict]:
+        """Ответы службы качества на вопросы из Telegram, о которых автору ещё не сообщили."""
+        if not self._admin:
+            return []
+        try:
+            r = await self._http.get("/api/operator/notifications/pending", params={"channel": "tg"},
+                                     headers=self._admin, timeout=15)
+        except httpx.HTTPError as e:
+            raise ApiError(f"Приложение недоступно: {type(e).__name__}") from e
+        if r.status_code != 200:
+            raise ApiError(f"Приложение ответило кодом {r.status_code}")
+        return list((r.json() or {}).get("items") or [])
+
+    async def ack_notification(self, esc_id: int) -> None:
+        try:
+            await self._http.post(f"/api/operator/notifications/{int(esc_id)}/ack", headers=self._admin, timeout=15)
+        except httpx.HTTPError as e:
+            raise ApiError(f"Приложение недоступно: {type(e).__name__}") from e
 
     async def ask(self, question: str, session_id: str | None = None, division: str | None = None) -> dict:
         body: dict = {"question": question}
@@ -28,7 +49,7 @@ class DocagentClient:
         if division:
             body["division"] = division
         try:
-            r = await self._http.post("/api/chat", json=body)
+            r = await self._http.post("/api/chat", json=body, headers=self._admin)
         except httpx.HTTPError as e:
             raise ApiError(f"Приложение недоступно: {type(e).__name__}") from e
         if r.status_code == 429:
@@ -54,7 +75,7 @@ class DocagentClient:
         if division:
             body["division"] = division
         try:
-            async with self._http.stream("POST", "/api/chat/stream", json=body) as r:
+            async with self._http.stream("POST", "/api/chat/stream", json=body, headers=self._admin) as r:
                 if r.status_code in (404, 405):
                     return await self.ask(question, session_id=session_id, division=division)
                 if r.status_code == 429:

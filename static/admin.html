@@ -13,6 +13,7 @@
   <header class="top">
     <div class="top-inner">
       <div class="brand"><img class="brand-logo" src="/static/img/logo-64.png" width="28" height="28" alt="" aria-hidden="true"> Где <em>написано?</em> · документы</div>
+      <a class="admin-link" href="/stats">Панель эксперта</a>
       <a class="admin-link" href="/wiki">Хранилище</a>
       <a class="admin-link" href="/gaps">Где не написано?</a>
       <a class="admin-link" href="/mail">Почта</a>
@@ -79,6 +80,11 @@
       <div class="table-wrap">
         <table><thead><tr><th>№</th><th>Когда</th><th>Вопрос</th><th>Причина</th><th>Кому / копия</th><th>Статус</th><th>Ответ эксперта</th></tr></thead><tbody id="esc"></tbody></table>
       </div>
+      <h3>Похожие открытые заявки</h3>
+      <p class="muted">Пограничные совпадения с уже отвеченными заявками. Надёжно совпавшие закрываются ответом эксперта сразу, эти — только после решения эксперта.</p>
+      <div class="table-wrap">
+        <table><thead><tr><th>Заявка</th><th>Вопрос</th><th>Похожа на</th><th>Ответ эксперта</th><th>Совпадение</th><th></th></tr></thead><tbody id="similar"></tbody></table>
+      </div>
       <h3>База разъяснений</h3>
       <div class="table-wrap">
         <table><thead><tr><th>Вопрос</th><th>Разъяснение</th><th>Связанный пункт</th><th>Выдано раз</th></tr></thead><tbody id="faq"></tbody></table>
@@ -97,6 +103,6 @@
       <div class="table-wrap"><table><thead><tr><th>Документ</th><th>Пункт</th><th>Ссылок в ответах</th></tr></thead><tbody id="popular"></tbody></table></div>
     </section>
   </div>
-  <script src="/static/admin.js?v=20261128a"></script>
+  <script src="/static/admin.js?v=20261207a"></script>
 </body>
 </html>

@@ -1,6 +1,8 @@
 """HTTP API и веб-чат."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import queue
 import logging
@@ -11,7 +13,7 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
@@ -133,7 +135,7 @@ def _install_security_headers(app: FastAPI) -> None:
         h.setdefault("Referrer-Policy", "no-referrer")
         h.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         h.setdefault("Cross-Origin-Opener-Policy", "same-origin")
-        if path.startswith(("/api/admin", "/api/operator", "/admin")):
+        if path.startswith(("/api/admin", "/api/operator", "/admin", "/stats")):
             h["Cache-Control"] = "no-store"
         elif path.startswith("/static/") and path.rsplit(".", 1)[-1].lower() in ("js", "css"):
             h["Cache-Control"] = "no-cache, must-revalidate"
@@ -262,6 +264,10 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
     def gaps_page():
         return FileResponse(STATIC / "gaps.html")
 
+    @app.get("/stats", include_in_schema=False)
+    def stats_page():
+        return FileResponse(STATIC / "stats.html")
+
     @app.get("/admin", include_in_schema=False)
     def admin_page():
         return FileResponse(STATIC / "admin.html")
@@ -348,8 +354,9 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
                           f"`RATE_LIMIT_PER_MINUTE` (сейчас {settings.rate_limit_per_minute} в минуту с одного адреса; "
                           "0 — без ограничения).",
               responses=CHAT_ERRORS)
-    async def chat(body: ChatIn, request: Request):
+    async def chat(body: ChatIn, request: Request, response: Response):
         s: Services = svc(request)
+        _session_gate(s, request, response, body.session_id or "")
         client = client_ip(request)
         trusted = client in settings.trusted_client_ip_set
         limit = settings.rate_limit_trusted_per_minute if trusted else None
@@ -370,6 +377,8 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
               responses=CHAT_ERRORS)
     async def chat_stream(body: ChatIn, request: Request):
         s: Services = svc(request)
+        cookie_jar = Response()
+        _session_gate(s, request, cookie_jar, body.session_id or "")
         client = client_ip(request)
         trusted = client in settings.trusted_client_ip_set
         limit = settings.rate_limit_trusted_per_minute if trusted else None
@@ -411,18 +420,24 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
                     last = key
                 yield progress.ndjson(ev)
 
-        return StreamingResponse(gen(), media_type="application/x-ndjson",
+        resp = StreamingResponse(gen(), media_type="application/x-ndjson",
                                  headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+        for k, v in cookie_jar.raw_headers:
+            if k.lower() == b"set-cookie":
+                resp.raw_headers.append((k, v))
+        return resp
 
     @app.post("/api/escalate", tags=["Чат и поиск"], summary="Передать вопрос в службу качества",
               description="Сотрудник сам просит передать вопрос эксперту (например, после вариантов по "
                           "подразделениям). Письмо уходит на QUALITY_EMAIL, сотрудник в копии.",
               responses=error_responses(404, 422))
-    def escalate(body: EscalateIn, request: Request):
+    def escalate(body: EscalateIn, request: Request, response: Response):
         s: Services = svc(request)
         _limit(s, request, "escalate", settings.practice_rate_limit_per_minute, "Слишком много запросов подряд")
+        _session_gate(s, request, response, body.session_id or "")
         ans = s.memory.get_answer(body.answer_id)
-        if ans is None:
+        # чужой ответ (из другой сессии) передать от своего имени нельзя
+        if ans is None or (ans["session_id"] and ans["session_id"] != (body.session_id or "")):
             raise HTTPException(404, "Ответ не найден")
         sess = s.assistant.session(body.session_id or "")
         cands = json.loads(ans["candidates"] or "[]")
@@ -563,6 +578,45 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
                 "box_name": s.boxes.name(f[0]["box"]) if f[0]["box"] else "",
                 "doc_date": doc_date(f[0]["mtime"]) if f[0]["mtime"] else None,
                 "clauses": [dict(r) for r in rows]}
+
+    def _is_bot(request: Request) -> bool:
+        """Запрос от Telegram-бота: действующий ADMIN_TOKEN в заголовке или адрес этой же машины."""
+        ip = client_ip(request)
+        if ip in ("127.0.0.1", "::1") or ip in settings.trusted_client_ip_set:
+            return True
+        token = settings.admin_token or ""
+        supplied = request.headers.get("x-admin-token") or ""
+        if not token or len(token) < settings.admin_token_min_length or not supplied:
+            return False
+        return hmac.compare_digest(hashlib.sha256(supplied.encode()).digest(), hashlib.sha256(token.encode()).digest())
+
+    def _session_gate(s: Services, request: Request, response: Response, session_id: str,
+                      strict: bool = True) -> bool:
+        """Сессия принадлежит этому браузеру (ключ в httpOnly cookie) или боту (tg-…).
+        strict — 403 для чужой сессии; иначе просто False."""
+        if not session_id:
+            return True
+        if session_id.startswith("tg-"):
+            if _is_bot(request):
+                return True
+            if strict:
+                raise HTTPException(403, "Эта сессия принадлежит другому пользователю")
+            return False
+        from app.websession import COOKIE
+
+        token = request.cookies.get(COOKIE) or ""
+        fresh = not token
+        if fresh:
+            token = s.websessions.new_token()
+        ok = s.websessions.claim(session_id, token)
+        if fresh:
+            secure = settings.session_cookie_secure == "on" or (
+                settings.session_cookie_secure == "auto" and request.url.scheme == "https")
+            response.set_cookie(COOKIE, token, max_age=settings.session_cookie_days * 86400, httponly=True,
+                                samesite="lax", secure=secure, path="/")
+        if not ok and strict:
+            raise HTTPException(403, "Эта сессия открыта в другом браузере")
+        return ok
 
     def _limit(s: Services, request: Request, bucket: str, per_minute: int, message: str) -> None:
         ip = client_ip(request)
@@ -783,6 +837,52 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
     def escalations_list(request: Request, limit: int = Query(100, ge=1, le=500)):
         return svc(request).escalations.list(limit)
 
+    @app.post("/api/operator/faq/reindex", tags=["Служба качества", "Админ"],
+              summary="Пересчитать векторы базы разъяснений", dependencies=admin,
+              responses=error_responses(401, 403))
+    def faq_reindex(request: Request):
+        return svc(request).faq.reindex()
+
+    @app.post("/api/operator/faq/backfill-variants", tags=["Служба качества", "Админ"],
+              summary="Создать перефразировки для разъяснений, у которых их нет", dependencies=admin,
+              responses=error_responses(401, 403))
+    def faq_backfill(request: Request, force: bool = Query(False)):
+        return svc(request).faq.backfill_variants(force=force)
+
+    @app.get("/api/operator/notifications/pending", tags=["Служба качества", "Админ"],
+             summary="Ответы службы качества, о которых автору ещё не сообщили",
+             description="Для Telegram-бота: канал `tg` (сессии tg-<id>). Автор получает ответ в тот же чат.",
+             dependencies=admin, responses=ADMIN_ERRORS)
+    def notifications_pending(request: Request, channel: str = Query("tg", pattern="^(tg|web)$")):
+        return {"items": svc(request).escalations.pending_notifications(f"{channel}-")}
+
+    @app.post("/api/operator/notifications/{esc_id}/ack", response_model=OkOut, tags=["Служба качества", "Админ"],
+              summary="Отметить, что автору сообщили ответ", dependencies=admin,
+              responses=error_responses(401, 403, 404))
+    def notifications_ack(esc_id: int, request: Request):
+        if not svc(request).escalations.mark_notified(esc_id):
+            raise HTTPException(404, "Нет такого уведомления или оно уже отмечено")
+        return {"ok": True}
+
+    @app.get("/api/session/{session_id}/notifications", tags=["Чат и поиск"],
+             summary="Ответы службы качества на вопросы этой веб-сессии",
+             description="Веб-чат раз в несколько секунд спрашивает, ответила ли служба качества на переданные "
+                         "из этой сессии вопросы. Каждый ответ отдаётся один раз.")
+    def session_notifications(session_id: str, request: Request, response: Response):
+        if not session_id.startswith("web-") or len(session_id) > 120:
+            return {"items": []}
+        s = svc(request)
+        _limit(s, request, "notify", settings.notify_rate_limit_per_minute, "Слишком частые запросы")
+        # ответ эксперта видит только браузер, которому принадлежит сессия (ключ в httpOnly cookie)
+        if not _session_gate(s, request, response, session_id, strict=False):
+            return {"items": []}
+        esc = s.escalations
+        items = []
+        for it in esc.pending_notifications(session_id):
+            if it["session_id"] == session_id and esc.mark_notified(it["id"]):
+                items.append(it)
+        return {"items": items}
+
     @app.post("/api/operator/escalations/{esc_id}/answer", tags=["Служба качества", "Админ"],
               summary="Ответ эксперта (имитация письма)",
               description="Финальный ответ попадает в базу разъяснений и используется для таких же вопросов. "
@@ -797,6 +897,58 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
             raise HTTPException(404, "Запрос не найден") from None
         except EscalationError as e:
             raise HTTPException(400, str(e)) from None
+
+    @app.get("/api/operator/escalations/{esc_id}/similar", tags=["Служба качества", "Админ"],
+             summary="Похожие открытые заявки",
+             description="Пограничные похожие заявки, которые ждут решения эксперта. С `recompute=true` — заново "
+                         "сверить все открытые заявки с разъяснением этой заявки (ничего не меняет).",
+             dependencies=admin, responses=error_responses(401, 403, 404))
+    def escalation_similar(esc_id: int, request: Request, recompute: bool = Query(False)):
+        esc = svc(request).escalations
+        if esc.get(esc_id) is None:
+            raise HTTPException(404, "Запрос не найден")
+        items = esc.find_similar(esc_id) if recompute else esc.similar_pending(esc_id)
+        return {"items": items}
+
+    @app.get("/api/operator/stats", tags=["Служба качества", "Админ"], summary="Панель эксперта: статистика",
+             description="Вопросы за период, доли исходов, заявки и время ответа эксперта, темы и документы, "
+                         "по которым уходят заявки, частые вопросы, использование разъяснений, время ответа бота, "
+                         "похожие открытые заявки. Только данные из базы.",
+             dependencies=admin, responses=ADMIN_ERRORS)
+    def operator_stats(request: Request, days: int = Query(30, ge=0, le=3650),
+                       include_tests: bool = Query(False)):
+        from app import expert_stats
+
+        s = svc(request)
+        return expert_stats.build(s.db, settings, s.escalations, days=days, include_tests=include_tests)
+
+    @app.get("/api/operator/similar", tags=["Служба качества", "Админ"],
+             summary="Все похожие открытые заявки, ждущие решения эксперта", dependencies=admin,
+             responses=ADMIN_ERRORS)
+    def similar_all(request: Request, limit: int = Query(200, ge=1, le=500)):
+        return {"items": svc(request).escalations.similar_pending(None, limit)}
+
+    @app.post("/api/operator/escalations/{esc_id}/similar/{target_id}/close", response_model=OkOut,
+              tags=["Служба качества", "Админ"], summary="Закрыть похожую заявку этим же ответом",
+              dependencies=admin, responses=error_responses(400, 401, 403, 404))
+    def similar_close(esc_id: int, target_id: int, request: Request):
+        from app.escalation import EscalationError
+
+        try:
+            ok = svc(request).escalations.close_with(esc_id, target_id)
+        except EscalationError as e:
+            raise HTTPException(400, str(e)) from None
+        if not ok:
+            raise HTTPException(404, "Заявка уже закрыта или не найдена")
+        return {"ok": True}
+
+    @app.post("/api/operator/escalations/{esc_id}/similar/{target_id}/dismiss", response_model=OkOut,
+              tags=["Служба качества", "Админ"], summary="Не закрывать: это другой вопрос",
+              dependencies=admin, responses=error_responses(401, 403, 404))
+    def similar_dismiss(esc_id: int, target_id: int, request: Request):
+        if not svc(request).escalations.dismiss_similar(esc_id, target_id):
+            raise HTTPException(404, "Нет такой похожей заявки")
+        return {"ok": True}
 
     @app.post("/api/operator/escalations/import-eml", tags=["Служба качества", "Админ"],
               summary="Импорт письма-ответа эксперта (.eml)", dependencies=admin,

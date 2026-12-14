@@ -5,9 +5,15 @@ const q = document.getElementById("q");
 const boxSel = document.getElementById("box");
 // Диалог: идентификатор сессии (в ней запоминается подразделение) и выбор подразделения
 const SESSION_KEY = "gnSession";
+function newSessionId() {
+  return "web-" + (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
+}
 let sessionId = localStorage.getItem(SESSION_KEY);
+// Сессия привязана к браузеру ключом в httpOnly cookie. Если сервер ответил, что сессия чужая
+// (например, cookie очищены), начинаем новую сессию: прежний диалог из другого браузера не читается.
+function resetSession() { sessionId = newSessionId(); localStorage.setItem(SESSION_KEY, sessionId); }
 if (!sessionId) {
-  sessionId = "web-" + (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
+  sessionId = newSessionId();
   localStorage.setItem(SESSION_KEY, sessionId);
 }
 let pendingDivision = null;
@@ -87,7 +93,7 @@ async function api(path, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.detail || `Ошибка ${r.status}`);
+  if (!r.ok) { const err = new Error(data.detail || `Ошибка ${r.status}`); err.status = r.status; throw err; }
   return data;
 }
 
@@ -592,8 +598,21 @@ function liveAnswer(wait) {
   }
   return {
     status(text) { status.textContent = text; },
+    // Пункты, найденные поиском до проверки реранкером: не ответ, а то, что сейчас проверяется
+    candidates(ev) {
+      if (!ev.items || !ev.items.length) return;
+      if (ev.scope && groups[""] && groups[""].list.dataset.preview === "1") fill(groups[""].list);
+      const g = group(ev.scope);
+      if (g.list.dataset.preview === "0") return;  // проверенные пункты уже пришли
+      g.list.dataset.preview = "1";
+      fill(g.list, el("div", { class: "sources-title live-preview-title" }, "Проверяю пункты:"),
+        ev.items.map(c => el("div", { class: "source-item live-item live-preview" },
+          el("div", {}, sourceLine(c), c.quote ? el("div", { class: "live-preview-quote" }, c.quote) : null))));
+      scrollDown();
+    },
     evidence(ev) {
       const g = group(ev.scope);
+      g.list.dataset.preview = "0";
       fill(g.list, el("div", { class: "sources-title" }, ev.items && ev.items.length ? "Нашла пункты:" : "Подходящих пунктов пока нет"),
         (ev.items || []).map(c => el("div", { class: "source-item live-item" },
           el("div", {}, sourceLine(c), c.quote ? el("blockquote", { class: "quote" }, `«${c.quote}»`) : null))));
@@ -615,8 +634,9 @@ async function askStream(body, wait) {
   if (!r.ok || !r.body || !r.body.getReader) {
     const data = await r.json().catch(() => ({}));
     const err = new Error(data.detail || `Ошибка ${r.status}`);
+    err.status = r.status;
     err.fallback = r.status === 404 || r.status === 405 || !r.body;
-    if (r.status === 429) err.fallback = false;
+    if (r.status === 429 || r.status === 403) err.fallback = false;
     throw err;
   }
   const live = liveAnswer(wait);
@@ -636,6 +656,7 @@ async function askStream(body, wait) {
       let ev;
       try { ev = JSON.parse(line); } catch (_) { continue; }
       if (ev.type === "status") live.status(ev.scope ? `${ev.scope}: ${ev.text}` : ev.text);
+      else if (ev.type === "candidates") live.candidates(ev);
       else if (ev.type === "evidence") live.evidence(ev);
       else if (ev.type === "draft") live.draft(ev);
       else if (ev.type === "final") final = ev.answer;
@@ -658,11 +679,15 @@ async function ask(question, division = null, divisionLabel = null) {
     const body = { question, session_id: sessionId, division: div };
     if (u.email) { body.user_email = u.email; body.user_name = u.name || ""; }
     let ans;
-    try {
-      ans = await askStream(body, wait);
-    } catch (err) {
-      if (!err.fallback) throw err;
-      ans = await api("/api/chat", body);
+    const once = async () => {
+      try { return await askStream(body, wait); }
+      catch (err) { if (!err.fallback) throw err; return await api("/api/chat", body); }
+    };
+    try { ans = await once(); }
+    catch (err) {
+      if (err.status !== 403) throw err;
+      resetSession(); body.session_id = sessionId;  // сессия чужая: продолжаем в новой
+      ans = await once();
     }
     wait.remove();
     renderAnswer(ans);
@@ -674,6 +699,22 @@ async function ask(question, division = null, divisionLabel = null) {
     q.focus();
   }
 }
+
+// Ответ службы качества приходит в этот же чат: раз в 15 секунд спрашиваем, нет ли новых ответов
+async function checkNotifications() {
+  if (document.hidden) return;
+  try {
+    const r = await api("/api/session/" + encodeURIComponent(sessionId) + "/notifications");
+    for (const it of r.items || []) {
+      chat.append(el("div", { class: "msg bot notice" },
+        el("div", { class: "answer-text" }, it.text)));
+      scrollDown();
+    }
+  } catch (e) { /* сеть недоступна: попробуем в следующий раз */ }
+}
+setInterval(checkNotifications, 15000);
+document.addEventListener("visibilitychange", checkNotifications);
+checkNotifications();
 
 form.addEventListener("submit", async (e) => {
   e.preventDefault();

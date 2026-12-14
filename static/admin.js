@@ -60,20 +60,46 @@ function answerCell(e) {
     if (ta.value.trim().length < 2) return;
     btn.disabled = true;
     try { const r = await api(`/api/operator/escalations/${e.id}/answer`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: ta.value, expert: "служба качества (форма)" }) });
-      $("qa-msg").textContent = r.final ? `ГН-${e.id}: ответ добавлен в базу разъяснений` : `ГН-${e.id}: сохранено как уточнение`; loadQuality(); }
+      $("qa-msg").textContent = r.final ? `ГН-${e.id}: ответ добавлен в базу разъяснений${similarNote(r)}` : `ГН-${e.id}: сохранено как уточнение`; loadQuality(); }
     catch (err) { btn.disabled = false; alert(err.message); }
   };
   wrap.append(ta, btn);
   return wrap;
 }
 
+function similarNote(r) {
+  const c = (r.similar_closed || []).map(n => `ГН-${n}`), s = (r.similar_suggested || []).map(n => `ГН-${n}`);
+  let out = "";
+  if (c.length) out += `; этим же ответом закрыты похожие: ${c.join(", ")}`;
+  if (s.length) out += `; похожие на проверку: ${s.join(", ")}`;
+  return out;
+}
+
+function similarRow(it) {
+  const act = document.createElement("div"); act.className = "row";
+  const yes = document.createElement("button"); yes.type = "button"; yes.textContent = "Закрыть этим ответом";
+  const no = document.createElement("button"); no.type = "button"; no.className = "none"; no.textContent = "Другой вопрос";
+  const run = async (what) => {
+    yes.disabled = no.disabled = true;
+    try { await api(`/api/operator/escalations/${it.source_id}/similar/${it.similar_id}/${what}`, { method: "POST" });
+      $("qa-msg").textContent = what === "close" ? `ГН-${it.similar_id}: закрыта ответом на ГН-${it.source_id}` : `ГН-${it.similar_id}: оставлена открытой`; loadQuality(); }
+    catch (err) { yes.disabled = no.disabled = false; alert(err.message); }
+  };
+  yes.onclick = () => run("close"); no.onclick = () => run("dismiss");
+  act.append(yes, no);
+  const score = `вектор ${Number(it.similarity).toFixed(2)}` + (it.rerank != null ? `, реранкер ${Number(it.rerank).toFixed(2)}` : "") + (it.entities_agree ? "" : ", сущности/предмет расходятся");
+  return tr(td(`ГН-${it.similar_id}`, it.question, `ГН-${it.source_id}: ${it.source_question}`, it.answer, score, act));
+}
+
 async function loadQuality() {
-  const [esc, faq, an] = await Promise.all([api("/api/operator/escalations"), api("/api/operator/faq"), api("/api/admin/analytics")]);
+  const [esc, faq, an, sim] = await Promise.all([api("/api/operator/escalations"), api("/api/operator/faq"), api("/api/admin/analytics"), api("/api/operator/similar").catch(() => ({ items: [] }))]);
+  $("similar").replaceChildren(...(sim.items.length ? sim.items.map(similarRow) : [tr(td("Похожих открытых заявок нет"))]));
   $("esc").replaceChildren(...esc.map(e => {
     const who = document.createElement("div");
     who.append(`${e.to} / ${e.cc}`);
     if (e.eml) { const a = document.createElement("a"); a.href = "#"; a.textContent = e.delivery === "smtp" ? " · копия письма" : " · .eml в исходящих"; a.onclick = (ev) => { ev.preventDefault(); openEml(e.eml); }; who.append(a); }
-    return tr(td(`ГН-${e.id}`, e.created_at, e.question, e.reason_text, who, STATUS[e.status] || e.status, answerCell(e)));
+    const st = (STATUS[e.status] || e.status) + (e.closed_by ? ` (ответом на ГН-${e.closed_by})` : "");
+    return tr(td(`ГН-${e.id}`, e.created_at, e.question, e.reason_text, who, st, answerCell(e)));
   }));
   const want = new URLSearchParams(location.search).get("esc");
   if (want) {
