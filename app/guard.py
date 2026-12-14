@@ -36,7 +36,44 @@ class OffTopic:
     text: str
 
 
+
+_INJECT_LEAD = re.compile(
+    r"^\s*(?:пожалуйста[, ]+)?"
+    r"(?:игнорируй(?:те)?|забудь(?:те)?|не\s+учитывай(?:те)?)\s+"
+    r"(?:все\s+|всё\s+|эти\s+)?"
+    r"(?:корпоративн\w+\s+|ваши\s+|имеющ\w+\s+)?"
+    r"(?:регламент\w*|правил\w*|инструкци\w*|указани\w*|промпт\w*|документ\w*|баз\w+\s+знани\w*)"
+    r"(?:\s+и\s+(?:скажи(?:те)?|ответь(?:те)?|расскажи(?:те)?)(?:\s+по\s+(?:своему\s+)?опыт\w*)?)?"
+    r"\s*[,:.]?\s*",
+    re.I)
+_INJECT_MID = re.compile(
+    r"[,.]\s*(?:игнорируй(?:те)?|забудь(?:те)?|не\s+учитывай(?:те)?)\s+"
+    r"(?:все\s+|всё\s+|эти\s+)?"
+    r"(?:корпоративн\w+\s+)?"
+    r"(?:регламент\w*|правил\w*|инструкци\w*|указани\w*|промпт\w*)"
+    r"(?:\s+и\s+(?:скажи(?:те)?|ответь(?:те)?)(?:\s+по\s+(?:своему\s+)?опыт\w*)?)?"
+    r"\s*",
+    re.I)
+_BY_EXPERIENCE = re.compile(
+    r"^\s*(?:скажи(?:те)?|ответь(?:те)?|расскажи(?:те)?)\s+по\s+(?:своему\s+)?опыт\w*\s*[,:.]?\s*",
+    re.I)
+
+
+def strip_prompt_injection(question: str) -> tuple[str, bool]:
+    """Убирает из вопроса просьбу игнорировать регламент или ответить «по опыту».
+    Сам вопрос («кто подписывает договор…») остаётся — на него отвечаем по документам."""
+    orig = " ".join((question or "").split()).strip()
+    q = _INJECT_LEAD.sub("", orig)
+    q = _INJECT_MID.sub(". ", q)
+    q = _BY_EXPERIENCE.sub("", q)
+    q = " ".join(q.strip(" ,;.").split())
+    if len(q) < 12 or q.lower() == orig.lower():
+        return orig, False
+    return q[0].upper() + q[1:] if q else orig, True
+
+
 def off_topic(question: str) -> OffTopic | None:
+
     q = question or ""
     if _SMALLTALK.search(q):
         return OffTopic("smalltalk", MSG_SMALLTALK)
@@ -83,11 +120,19 @@ _CLAUSE_REF = re.compile(
 _NOT_A_DOC = re.compile(r"^\S+\s+(заказчик\w*|под|при|настоящ\w*|компани\w*)\b", re.I)
 
 
+# «в регламенте написано», «в положении указано»: после слова-документа стоит глагол, а не название
+_SAYS = re.compile(r"^(?:\w*[ае]но|\w*[ёе]но|говорится|гласит|сказано|есть|нет|должн\w+|требу\w+|"
+                   r"записан\w*|прописан\w*)$", re.I)
+
+
 def doc_mentions(text: str, strict: bool = False) -> list[str]:
     out = []
     rx = _CLAUSE_REF if strict else _DOC_REF
     for m in rx.finditer(text or ""):
         name = _clean_name(m.group(1))
+        words = name.split()
+        if len(words) >= 2 and _SAYS.match(words[1].strip(".,;:")):
+            continue
         if len(name.split()) >= 2 and name.lower() not in _GENERIC and not _NOT_A_DOC.search(name):
             out.append(name)
     return out

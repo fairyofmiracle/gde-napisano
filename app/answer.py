@@ -13,10 +13,10 @@ from concurrent.futures import TimeoutError as FutureTimeout
 
 from app import progress
 from app.llm import LLMError
-from app.llm.prompts import (ANSWER_SYSTEM, CONFLICT_SYSTEM, REWRITE_SYSTEM, VERIFIER_SYSTEM, answer_user,
+from app.llm.prompts import (ANSWER_SYSTEM, CONFLICT_SYSTEM, COVERAGE_SYSTEM, REWRITE_SYSTEM, VERIFIER_SYSTEM, answer_user,
                              conflict_user, looks_like_injection, rewrite_user, verifier_user)
 from app.profanity import REFUSAL_TEXT, ProfanityFilter
-from app.rewrite import rule_rewrite, split_question
+from app.rewrite import rule_rewrite, split_question, uncovered_parts, plain_question
 from app.search import Candidate, Searcher
 from app.text import normalize, stem
 
@@ -161,6 +161,31 @@ def parse_json(text: str) -> dict:
     return json.loads(m.group(0))
 
 
+def _as_bool(v) -> bool:
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "yes", "да", "1")
+    return bool(v)
+
+
+def sane_answer(data) -> dict:
+    """Ответ модели приводится к ожидаемому виду: кривые элементы отбрасываются, а не роняют обработку.
+    quotes — только объекты (строки, числа, null пропускаются), used — список, flags — список строк."""
+    if not isinstance(data, dict):
+        raise ValueError("ответ модели не объект")
+    q = data.get("quotes")
+    if isinstance(q, dict):
+        q = [q]
+    data["quotes"] = [x for x in q if isinstance(x, dict)] if isinstance(q, list) else []
+    u = data.get("used")
+    data["used"] = u if isinstance(u, list) else ([u] if isinstance(u, (int, str)) and not isinstance(u, bool) else [])
+    f = data.get("flags")
+    data["flags"] = [str(x) for x in f] if isinstance(f, list) else ([f] if isinstance(f, str) else [])
+    for k in ("answerable", "conflict"):
+        if k in data:
+            data[k] = _as_bool(data[k])
+    return data
+
+
 class AnswerService:
     def __init__(self, settings, searcher: Searcher, llm, memory, boxes, rng: random.Random | None = None) -> None:
         self.settings = settings
@@ -255,10 +280,16 @@ class AnswerService:
                           "Новых формулировок нет: повторный поиск не нужен", t)
                 break
             before = top
+            compound = self._is_compound(question)
+            if not compound:
+                queries = queries[: max(1, s.rewrite_max_queries)]
             for q in queries:
                 tried.add(normalize(q))
-                extra = self.searcher.search(q, boxes or res.route.boxes or None, strict=strict, route=route)
+                extra = self.searcher.search(q, boxes or res.route.boxes or None, strict=strict, route=route,
+                                             top_n=s.rewrite_rerank_top_n or None)
                 cands = self._merge(cands, extra.candidates)
+                if s.rewrite_early_exit and not compound and self._assess(cands)[0] == CONFIDENT:
+                    break
             mode, top, ambiguous_with = self._assess(cands)
             better = top > before + 1e-6
             if better:
@@ -292,26 +323,22 @@ class AnswerService:
             data, llm_failed = None, False
             progress.status("Пишу ответ", "generate")
             try:
-                prompt = answer_user(question, [
+                ask_q = plain_question(question, getattr(self, "synonyms", None))
+                prompt = answer_user(ask_q, [
                     {"ref": c.ref, "section": c.section, "text": clip_text(c.text, s.answer_ctx_chars)} for c in ctx])
-                if progress.active():
-                    draft = progress.AnswerDraft()
-                    r = self.llm.chat_stream(ANSWER_SYSTEM, prompt, json_mode=True, on_delta=draft.feed)
-                    draft.flush()
-                else:
-                    r = self.llm.chat(ANSWER_SYSTEM, prompt, json_mode=True)
-                prompt_tokens += r.prompt_tokens
-                completion_tokens += r.completion_tokens
-                provider = r.provider
-                data = parse_json(r.text)
+                data, used, retried = self._generate_json(prompt, stream=progress.active())
+                prompt_tokens += used[0]
+                completion_tokens += used[1]
+                provider = self.llm.provider
                 trace.add("generate", "Ответ модели", "ok",
-                          f"{r.provider}: {r.prompt_tokens}+{r.completion_tokens} токенов", t)
+                          f"{self.llm.provider}: {used[0]}+{used[1]} токенов"
+                          + (" (повтор)" if retried else ""), t)
             except LLMError as e:
                 log.error("LLM недоступна: %s", e)  # подробности только в логе
                 llm_failed = True
                 out["llm_error"] = "llm_unavailable"
                 trace.add("generate", "Ответ модели", "fail", "Модель недоступна: показываю дословно пункт", t)
-            except (ValueError, json.JSONDecodeError) as e:
+            except (ValueError, json.JSONDecodeError, TypeError, AttributeError) as e:
                 log.warning("Не разобран ответ модели: %s", e)
                 trace.add("generate", "Ответ модели", "fail", "Ответ модели не разобран", t)
 
@@ -326,7 +353,7 @@ class AnswerService:
                     citations = self._fallback_citation(data, ctx)
                 if data and data.get("answerable") and citations:
                     trace.add("verify_quote", "Проверка цитаты", "ok",
-                              f"Подтверждено цитат: {len(citations)} из {len(data.get('quotes') or []) or 1}")
+                              f"Подтверждено цитат: {len(citations)} из {len(data.get('quotes') if isinstance(data.get('quotes'), list) else []) or 1}")
                     text = self._clean_refs(str(data.get("answer") or "").strip(), len(ctx))
                     citations = self._complete_citations(data, text, ctx, citations)
                     advice = str(data.get("advice") or "").strip()
@@ -361,6 +388,24 @@ class AnswerService:
                         out["answer_kind"] = "answer"
                         out["practice"] = self.memory.practice_for(main.doc_id, main.clause_no)
                         out["owner"] = self._owner(main.box, question)
+                    if out.get("answer_kind") in ("answer", "quote_only") and self._is_compound(question):
+                        cited_c = [ctx[c["n"] - 1] for c in (out.get("citations") or citations or []) if 1 <= c.get("n", 0) <= len(ctx)]
+                        src = [c.text for c in cited_c]
+                        out["not_covered"] = self._not_covered(question, data) if out.get("answer_kind") == "answer" else []
+                        det = uncovered_parts(question, src)
+                        if det:
+                            # детерминированная проверка важнее: модель часто не заполняет not_covered
+                            have = {normalize(x) for x in out["not_covered"]}
+                            out["not_covered"] = out["not_covered"] + [x for x in det if normalize(x) not in have]
+                        if not out["not_covered"] and out.get("answer_kind") == "answer" and not data.get("conflict"):
+                            nc, (cpt, cct) = self._coverage_check(question, out.get("text") or "", cited_c)
+                            out["not_covered"] = nc
+                            prompt_tokens += cpt
+                            completion_tokens += cct
+                        if out.get("not_covered") or det is not None:
+                            nc = out.get("not_covered") or []
+                            trace.add("coverage", "Покрыты ли все части вопроса", "warn" if nc else "ok",
+                                      ("Нет ответа на: " + "; ".join(nc)) if nc else "Ответ покрывает все части вопроса")
                     if data.get("conflict"):
                         out["conflict"] = True
                         trace.add("conflict", "Проверка противоречий", "warn",
@@ -372,9 +417,10 @@ class AnswerService:
                     if "injection" in (data.get("flags") or []):
                         out["warnings"].append("В тексте документа были фразы, похожие на команды. "
                                                "Они проигнорированы, ответ построен только по существу пункта.")
-                elif (data is not None and not data.get("answerable") and top >= s.quote_fallback_score
-                      and ambiguous_with is None):
-                    # реранкер уверен в первом пункте, а модель не справилась: отдаём пункт дословно со ссылкой
+                elif (data is not None and not data.get("answerable")
+                      and self._can_quote_fallback(question, ctx[0] if ctx else None, top, ambiguous_with)):
+                    # реранкер уверен в пункте (и, если оценка чуть ниже 0.95, предмет вопроса в нём есть):
+                    # модель не сформулировала ответ — отдаём пункт дословно. Непроверенную цитату не подменяем.
                     trace.add("verify_quote", "Проверка цитаты", "warn",
                               f"Модель не сформулировала ответ, но пункт оценён на {top:.2f}: показываю его дословно")
                     out["quote_check"] = "reranker_fallback"
@@ -409,6 +455,14 @@ class AnswerService:
             if getattr(self.searcher, "indexer", None) is not None and self.searcher.indexer.running:
                 out["text"] += " Сейчас идёт индексация документов — попробуйте спросить ещё раз через минуту."
 
+        if self._is_compound(question) and not out.get("not_covered") and not out.get("conflict"):
+            src = [c.get("quote") or c.get("text") or "" for c in (out.get("citations") or []) + (out.get("variants") or [])]
+            nc = uncovered_parts(question, src)
+            if nc:
+                out["not_covered"] = nc
+                trace.add("coverage", "Покрыты ли все части вопроса", "warn",
+                          "Нет ответа на: " + "; ".join(nc))
+
         decision = {CONFIDENT: ("ok", "Ответ с проверенной цитатой" if out["answer_kind"] == "answer"
                                 else "Только цитата из документа"),
                     UNCERTAIN: ("warn", f"Уточнение: предложены варианты ({len(out['variants'])})"),
@@ -430,6 +484,44 @@ class AnswerService:
                                   "clause_no": c.clause_no, "box": c.box, "score": round(c.score, 4)}
                                  for c in cands[:5]]}
         return out
+
+    @staticmethod
+    def _is_compound(question: str) -> bool:
+        """Вопрос из нескольких частей: два вопросительных знака или «… и какой/сколько/кто …»."""
+        return len(split_question(question)) > 1 or bool(re.search(
+            r"\?.+\?|\b(?:и|а также|а ещё|а еще|также|плюс|и ещё|и еще)[\s,]+(?:какой|какая|какие|какое|каких|сколько|"
+            r"кто|кому|когда|куда|где|как|что|чем|почему|зачем|в какой|на какой|в какие|можно|нужно|надо)\b",
+            question, re.I | re.S))
+
+    @staticmethod
+    def _clean_parts(question: str, raw) -> list[str]:
+        if isinstance(raw, str):
+            raw = [raw]
+        parts, seen = [], {normalize(question)}
+        for x in raw if isinstance(raw, list) else []:
+            t = " ".join(str(x).split()).strip()
+            if 8 <= len(t) <= 240 and normalize(t) not in seen:
+                seen.add(normalize(t))
+                parts.append(t)
+        return parts[:3]
+
+    def _not_covered(self, question: str, data: dict) -> list[str]:
+        """Части составного вопроса, на которые пункты не отвечают (по словам модели). Для одиночного вопроса
+        пусто: иначе любая неточность модели создавала бы лишние заявки."""
+        return self._clean_parts(question, data.get("not_covered")) if self._is_compound(question) else []
+
+    def _coverage_check(self, question: str, answer: str, cited) -> tuple[list[str], tuple[int, int]]:
+        """Отдельная проверка: на все ли части составного вопроса есть ответ в найденных пунктах.
+        Сбой модели = считаем, что ответ полный (лишних заявок не создаём)."""
+        try:
+            quotes = "\n".join(f"- {clip_text(c.text, 400)}" for c in cited)
+            r = self.llm.chat(COVERAGE_SYSTEM, f"Вопрос сотрудника: {question}\n\nПункты регламента:\n{quotes}\n\n"
+                              f"Ответ: {answer}", json_mode=True)
+            data = parse_json(r.text)
+            return self._clean_parts(question, data.get("unanswered")), (r.prompt_tokens, r.completion_tokens)
+        except (LLMError, ValueError, json.JSONDecodeError, AttributeError) as e:
+            log.info("проверка полноты ответа не удалась: %s", type(e).__name__)
+            return [], (0, 0)
 
     # --- агент-проверяющий ----------------------------------------------------------------
     def _verify_call(self, question: str, out: dict) -> tuple[dict | None, tuple[int, int], str]:
@@ -715,6 +807,69 @@ class AnswerService:
                 by_key[c.key] = c
         return sorted(by_key.values(), key=lambda c: -c.score)
 
+
+    def _generate_json(self, prompt: str, *, stream: bool = False) -> tuple[dict, tuple[int, int], bool]:
+        """Ответ модели JSON-ом. Если модель сказала «нет ответа» или не дала цитат — один повтор
+        при температуре 0: на удачный ответ не влияем, на сбой не падаем."""
+        def once(use_stream: bool):
+            if use_stream:
+                draft = progress.AnswerDraft()
+                r = self.llm.chat_stream(ANSWER_SYSTEM, prompt, json_mode=True, on_delta=draft.feed)
+                draft.flush()
+                return r
+            return self.llm.chat(ANSWER_SYSTEM, prompt, json_mode=True)
+
+        r = once(stream)
+        used = [int(r.prompt_tokens or 0), int(r.completion_tokens or 0)]
+        data = sane_answer(parse_json(r.text))
+        def weak(d: dict) -> bool:
+            if not d.get("answerable"):
+                return True
+            return not any(isinstance(q, dict) and (q.get("quote") or q.get("n")) for q in (d.get("quotes") or []))
+        if not weak(data):
+            return data, (used[0], used[1]), False
+        saved = getattr(self.llm, "temperature", None)
+        try:
+            if saved is not None:
+                self.llm.temperature = 0.0
+            r2 = once(False)
+            used[0] += int(r2.prompt_tokens or 0)
+            used[1] += int(r2.completion_tokens or 0)
+            alt = sane_answer(parse_json(r2.text))
+            if not weak(alt):
+                return alt, (used[0], used[1]), True
+        except (LLMError, ValueError, json.JSONDecodeError, TypeError, AttributeError) as e:
+            log.info("повтор ответа модели не удался: %s", type(e).__name__)
+        finally:
+            if saved is not None:
+                try:
+                    self.llm.temperature = saved
+                except Exception:
+                    pass
+        return data, (used[0], used[1]), False
+
+    def _clause_covers_topic(self, question: str, cand) -> bool:
+        """Предмет вопроса (договор, заявка, смета…) назван в тексте или названии найденного пункта."""
+        from app.faq import topic_stems, topics_agree
+        syn = getattr(self, "synonyms", None)
+        if cand is None or not topic_stems(question, syn):
+            return False
+        src = " ".join(x for x in (cand.text, cand.doc_title, cand.ref) if x)
+        return topics_agree(question, src, syn)
+
+    def _can_quote_fallback(self, question: str, cand, top: float, ambiguous_with) -> bool:
+        """Дословная выдача пункта, если модель не нашла ответа. Не применяется к кривой цитате
+        (answerable=true). Чуть ниже порога 0.95 — только когда предмет вопроса есть в пункте."""
+        s = self.settings
+        # Порог больше 1 — выключено явно (тесты и настройки), дополнительные пути тоже молчат.
+        if s.quote_fallback_score > 1.0:
+            return False
+        if top >= s.quote_fallback_score and ambiguous_with is None:
+            return True
+        if cand is None or top < min(s.quote_fallback_score, 0.90):
+            return False
+        return self._clause_covers_topic(question, cand)
+
     def _quote_only(self, out: dict, c: Candidate, question: str, text: str,
                     citations: list[dict] | None = None) -> None:
         """Режим «только цитата»: дословный текст пункта без формулировки модели."""
@@ -786,7 +941,8 @@ class AnswerService:
         для таких пунктов берём начало пункта дословно, чтобы ссылка и проверка чисел опирались на них."""
         have = {c["n"] for c in citations}
         refs = {int(m) for m in re.findall(r"\[(\d+)\]", text)}
-        for u in data.get("used") or []:
+        used = data.get("used")
+        for u in used if isinstance(used, list) else []:
             try:
                 refs.add(int(u))
             except (TypeError, ValueError):
@@ -804,7 +960,8 @@ class AnswerService:
     def _fallback_citation(self, data: dict, ctx: list[Candidate]) -> list[dict]:
         """Модель не дала дословную цитату: показываем начало пункта, на который она сослалась."""
         try:
-            n = int((data.get("used") or [1])[0])
+            used = data.get("used")
+            n = int((used if isinstance(used, list) and used else [1])[0])
         except (TypeError, ValueError):
             n = 1
         n = n if 1 <= n <= len(ctx) else 1
@@ -816,7 +973,10 @@ class AnswerService:
 
     def _verified_citations(self, data: dict, ctx: list[Candidate]) -> list[dict]:
         out = []
-        for q in data.get("quotes") or []:
+        quotes = data.get("quotes")
+        for q in (quotes if isinstance(quotes, list) else [quotes] if isinstance(quotes, dict) else []):
+            if not isinstance(q, dict):  # модель вернула строку или число вместо объекта: пропускаем
+                continue
             try:
                 n = int(q.get("n"))
             except (TypeError, ValueError):

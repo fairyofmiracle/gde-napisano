@@ -127,8 +127,14 @@ class CrossEncoderReranker:
     """BAAI/bge-reranker-v2-m3: сырой логит → сигмоида, оценка строго в [0, 1]."""
 
     def __init__(self, model_name: str, device: str = "cpu", max_length: int = 512, cache_size: int = 4096,
-                 batch_size: int = 4) -> None:
+                 batch_size: int = 4, quantize: bool = False) -> None:
         self.model_name = model_name
+        self.quantize = bool(quantize) and device == "cpu"
+        self.quantized = False
+        self._qmodel = None
+        # int8 ошибается до ~0.08 по оценке: пункты, чья оценка влияет на решение (порог уверенности 0.5,
+        # дословный пункт 0.95, неоднозначность, пороги FAQ), переоцениваем точной моделью — не больше refine_top
+        self.refine_low, self.refine_high, self.refine_top = 0.25, 0.99, 2
         self.device = device
         self.max_length = max_length
         self._model = None
@@ -147,8 +153,21 @@ class CrossEncoderReranker:
                     from sentence_transformers import CrossEncoder
 
                     log.info("Загружаю реранкер %s", self.model_name)
-                    self._model = CrossEncoder(self.model_name, device=self.device, max_length=self.max_length,
-                                               activation_fn=torch.nn.Identity())
+                    m = CrossEncoder(self.model_name, device=self.device, max_length=self.max_length,
+                                     activation_fn=torch.nn.Identity())
+                    if self.quantize:
+                        try:
+                            import copy
+
+                            q = copy.deepcopy(m)
+                            torch.quantization.quantize_dynamic(q.model, {torch.nn.Linear}, dtype=torch.qint8,
+                                                                inplace=True)
+                            self._qmodel = q
+                            self.quantized = True
+                            log.info("Реранкер: int8 для первичной оценки, fp32 для пунктов в зоне решений")
+                        except Exception as e:  # нет бэкенда квантования — работаем в fp32
+                            log.warning("Реранкер: квантование не удалось (%s), работаю без него", type(e).__name__)
+                    self._model = m
         return self._model
 
     def score(self, query: str, passages: list[str]) -> list[float]:
@@ -160,9 +179,19 @@ class CrossEncoderReranker:
         todo = sorted({p for p, v in zip(passages, out) if v is None}, key=len)
         if todo:
             # короткие пункты вместе: меньше дополнения до длины самого длинного в пачке, оценки те же
-            logits = self.model.predict([(query, p) for p in todo], batch_size=self.batch_size,
-                                        activation_fn=torch.nn.Identity(), show_progress_bar=False)
+            exact = self.model
+            fast = self._qmodel if self.quantized and self._qmodel is not None else exact
+            logits = fast.predict([(query, p) for p in todo], batch_size=self.batch_size,
+                                  activation_fn=torch.nn.Identity(), show_progress_bar=False)
             fresh = {p: min(1.0, max(0.0, sigmoid(float(x)))) for p, x in zip(todo, np.asarray(logits).reshape(-1))}
+            if fast is not exact:
+                zone = sorted((p for p, v in fresh.items() if self.refine_low <= v < self.refine_high),
+                              key=lambda p: -fresh[p])[: self.refine_top]
+                if zone:
+                    ex = exact.predict([(query, p) for p in zone], batch_size=self.batch_size,
+                                       activation_fn=torch.nn.Identity(), show_progress_bar=False)
+                    for p, x in zip(zone, np.asarray(ex).reshape(-1)):
+                        fresh[p] = min(1.0, max(0.0, sigmoid(float(x))))
             for p, v in fresh.items():
                 self.cache.put((query, p), v)
             out = [v if v is not None else fresh[p] for p, v in zip(passages, out)]
@@ -191,4 +220,5 @@ def make_reranker(settings):
     if settings.reranker_provider == "fake":
         return FakeReranker()
     return CrossEncoderReranker(settings.reranker_model, settings.model_device, settings.reranker_max_length,
-                                getattr(settings, "rerank_cache_size", 4096), getattr(settings, "rerank_batch_size", 4))
+                                getattr(settings, "rerank_cache_size", 4096), getattr(settings, "rerank_batch_size", 4),
+                                getattr(settings, "reranker_quantize", False))

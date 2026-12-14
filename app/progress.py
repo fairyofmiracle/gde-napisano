@@ -19,6 +19,9 @@ _sink: contextvars.ContextVar[Callable[[dict], None] | None] = contextvars.Conte
 _scope: contextvars.ContextVar[str] = contextvars.ContextVar("progress_scope", default="")
 
 
+_once: contextvars.ContextVar[set | None] = contextvars.ContextVar("progress_once", default=None)
+
+
 def active() -> bool:
     return _sink.get() is not None
 
@@ -37,12 +40,27 @@ def emit(kind: str, **data) -> None:
         log.debug("событие не отправлено", exc_info=True)
 
 
+def emit_once(kind: str, **data) -> bool:
+    """Событие не чаще одного раза за вопрос (и подразделение): например, предварительные пункты."""
+    seen = _once.get()
+    if seen is None or _sink.get() is None:
+        return False
+    key = (kind, _scope.get())
+    if key in seen:
+        return False
+    seen.add(key)
+    emit(kind, **data)
+    return True
+
+
 @contextmanager
 def listening(sink: Callable[[dict], None]):
     token = _sink.set(sink)
+    token_once = _once.set(set())
     try:
         yield
     finally:
+        _once.reset(token_once)
         _sink.reset(token)
 
 

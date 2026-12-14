@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from app import investigation, progress
 from app.escalation import EscalationError
-from app.guard import missing_documents, off_topic
+from app.guard import missing_documents, off_topic, strip_prompt_injection
 from app.simplify import can_simplify, payload_from_answer
 
 log = logging.getLogger(__name__)
@@ -40,6 +40,27 @@ CLARIFY_TEXT = ("Ответ зависит от подразделения: в �
                 "В каком подразделении вы работаете?")
 FAQ_LABEL = "Разъяснение службы качества"
 
+# --- память диалога ---------------------------------------------------------------------
+# Уточняющий вопрос без названия темы: «а кому его отправляют?», «а в какой срок?»
+_ANAPHOR = re.compile(r"\b(его|ее|её|их|ему|ей|им|ним|него|нее|неё|них|он|она|они|оно|этого|этой|этом|этим|эту|"
+                      r"этот|эта|эти|тот|такой|такая|такие|тогда|оттуда|туда)\b", re.I)
+_CONNECTOR = re.compile(r"^\s*(а|и|ну|тогда|ещё|еще)\b", re.I)
+CONTEXT_TTL_MIN = 30   # прошлый вопрос помним полчаса
+CONTEXT_MAX_WORDS = 12  # длинный вопрос считаем самостоятельным
+CONTEXT_SYSTEM = (
+    "Ты помогаешь поиску по корпоративным регламентам. Дан предыдущий вопрос сотрудника, начало ответа на него и "
+    "новый вопрос. Если новый вопрос непонятен без предыдущего (в нём «его», «она», «они», «а в какой срок?» и т. п.), "
+    "перепиши его в один самостоятельный вопрос, подставив тему из предыдущего. Ничего не выдумывай, не отвечай на "
+    "вопрос, не добавляй факты. Если новый вопрос понятен сам по себе, верни его без изменений. "
+    "Ответь только текстом вопроса, одной строкой.")
+
+
+def looks_like_followup(q: str) -> bool:
+    words = re.findall(r"[\w-]+", q or "", re.U)
+    if not words or len(words) > CONTEXT_MAX_WORDS:
+        return False
+    return bool(_ANAPHOR.search(q)) or (bool(_CONNECTOR.match(q)) and len(words) <= 8)
+
 
 class Assistant:
     def __init__(self, settings, db, boxes, searcher, answers, memory, glossary, faq, escalations) -> None:
@@ -60,7 +81,7 @@ class Assistant:
             if rows:
                 return dict(rows[0])
         return {"session_id": session_id, "division": "", "clarify_count": 0, "pending_question": "",
-                "user_email": "", "user_name": ""}
+                "user_email": "", "user_name": "", "last_question": "", "last_answer": "", "last_at": ""}
 
     def _attach_labels(self, out: dict) -> None:
         """Подставить метки подпунктов («1.3, подп. 1») в ссылки ответа; point_id и номера не меняются."""
@@ -86,12 +107,46 @@ class Assistant:
             return
         self.db.execute(
             "INSERT INTO sessions(session_id, division, clarify_count, pending_question, user_email, user_name,"
-            " updated_at) VALUES(?,?,?,?,?,?,datetime('now')) ON CONFLICT(session_id) DO UPDATE SET"
+            " last_question, last_answer, last_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,datetime('now'))"
+            " ON CONFLICT(session_id) DO UPDATE SET"
             " division=excluded.division, clarify_count=excluded.clarify_count,"
             " pending_question=excluded.pending_question, user_email=excluded.user_email,"
-            " user_name=excluded.user_name, updated_at=datetime('now')",
+            " user_name=excluded.user_name, last_question=excluded.last_question,"
+            " last_answer=excluded.last_answer, last_at=excluded.last_at, updated_at=datetime('now')",
             (sess["session_id"], sess.get("division") or "", int(sess.get("clarify_count") or 0),
-             sess.get("pending_question") or "", sess.get("user_email") or "", sess.get("user_name") or ""))
+             sess.get("pending_question") or "", sess.get("user_email") or "", sess.get("user_name") or "",
+             sess.get("last_question") or "", sess.get("last_answer") or "", sess.get("last_at") or ""))
+
+    def _contextualize(self, q: str, sess: dict) -> str:
+        """Уточняющий вопрос → самостоятельный, по прошлому вопросу этой же сессии. Нет контекста или вопрос
+        самостоятельный: вернёт пустую строку."""
+        prev = (sess.get("last_question") or "").strip()
+        if not prev or not looks_like_followup(q):
+            return ""
+        try:
+            fresh = self.db.query("SELECT 1 FROM sessions WHERE session_id=? AND last_at != '' "
+                                  "AND last_at >= datetime('now', ?)", (sess.get("session_id") or "",
+                                                                        f"-{CONTEXT_TTL_MIN} minutes"))
+        except Exception:
+            return ""
+        if not fresh:
+            return ""
+        out = ""
+        try:
+            llm = self.answers.llm
+            user = (f"Предыдущий вопрос: {prev}\nНачало ответа: {(sess.get('last_answer') or '')[:300]}\n"
+                    f"Новый вопрос: {q}")
+            out = " ".join((llm.chat(CONTEXT_SYSTEM, user).text or "").split()).strip(" «»\"")
+        except Exception as e:  # сбой модели не должен ломать ответ: ниже запасной вариант по правилам
+            log.info("уточняющий вопрос не переписан моделью: %s", type(e).__name__)
+        if (not (8 <= len(out) <= 300) or out[:1] in "{[" or '":' in out
+                or out.lower().startswith(("предыдущий вопрос", "новый вопрос"))):
+            out = ""
+        if not out and _ANAPHOR.search(q):
+            out = f"{prev.rstrip(' ?.!')}? {q}"
+        if out and out.strip(" ?.!").lower() == q.strip(" ?.!").lower():
+            return ""
+        return out[:400]
 
     def division_options(self) -> list[dict]:
         return [{"id": b, "label": self.boxes.name(b)} for b in self.boxes.ids()]
@@ -117,6 +172,7 @@ class Assistant:
         if self.answers.profanity.check(q):
             return self._finish(self.answers._refused(t0), sess, outcome="refused", record=False)
 
+        q, stripped = strip_prompt_injection(q)
         ot = off_topic(q)
         if ot:
             out = self._base(q, "offtopic", ot.text, t0)
@@ -127,12 +183,29 @@ class Assistant:
                              "ms": None}]
             return self._finish(out, sess, outcome="offtopic")
 
+        orig_q = q
+        ctx_q = self._contextualize(q, sess)
+        if ctx_q:
+            q = ctx_q
+            q, ctx_stripped = strip_prompt_injection(q)
+            stripped = stripped or ctx_stripped
         search_q, terms = self.glossary.expand(q)
         progress.status("Ищу в документах", "search")
+        inject_step = None
+        if stripped:
+            inject_step = {"step": "guard", "title": "Проверка вопроса", "status": "ok",
+                           "detail": "Из вопроса убрана просьба игнорировать регламент или ответить не по документам. "
+                                     f"Ищу по формулировке: «{q}»", "ms": None}
 
         hit = self.faq.lookup(q, division=cur_div if cur_div != UNKNOWN else "")
+        suggestion = None
+        if hit and hit.get("suggest"):
+            suggestion, hit = hit, None  # «похоже»: подсказка, поиск по регламентам продолжается
         if hit:
-            return self._finish(self._faq_answer(q, hit, t0), sess, outcome="faq")
+            out = self._faq_answer(q, hit, t0)
+            if inject_step:
+                out.setdefault("steps", []).insert(0, inject_step)
+            return self._finish(out, sess, outcome="faq")
 
         explicit = [b for b in self.boxes.mentioned(q) if b in self.boxes.boxes]
         manual = [b for b in (boxes or []) if b in self.boxes.boxes]
@@ -161,9 +234,20 @@ class Assistant:
                 out = self.answers.ask(q, None, pre=pre, search_query=search_q, route=False)
         sess["pending_question"] = ""
         out["_t0"] = t0
+        if inject_step:
+            out.setdefault("steps", []).insert(0, inject_step)
+        if ctx_q:
+            out.setdefault("steps", []).insert(0, {
+                "step": "context", "title": "Память диалога", "status": "ok",
+                "detail": f"Вопрос «{orig_q}» понят по предыдущему вопросу диалога: «{ctx_q}»", "ms": None})
 
         self._missing_docs(q, out)
         self._maybe_escalate(q, out, sess)
+        self._partial(q, out, sess)
+        # Подсказка «Похоже…» нужна, когда по регламентам уверенного ответа нет; рядом с уверенным ответом по пунктам
+        # она только мешает.
+        if suggestion and out.get("mode") != "confident":
+            self._add_suggestion(out, suggestion)
         out["glossary"] = self.glossary.explain(q, *[c.get("quote", "") for c in out.get("citations") or []])
         return self._finish(out, sess, outcome=self._outcome(out))
 
@@ -327,6 +411,77 @@ class Assistant:
                        "настроен)") + f": {to}, копия {cc}" + (" (повтор, новое письмо не создано)"
                                                                if esc.get("duplicate") else ""), "ms": None})
 
+    def _add_suggestion(self, out: dict, hit: dict) -> None:
+        """Нечёткое совпадение с разъяснением службы качества: показываем как подсказку над обычным ответом.
+        Это не ответ на вопрос: обычный поиск по регламентам и заявка (если нужна) остаются как есть."""
+        out["text"] = (f"Похоже, на похожий вопрос уже отвечали: «{hit['question']}» — {hit['answer']}\n"
+                       + ("В вашем вопросе есть детали (город, подразделение, срок), которых нет в том вопросе. "
+                        if hit.get("entity_mismatch") else "")
+                       + "Это подсказка, а не подтверждённый ответ на ваш вопрос.\n\n" + (out.get("text") or ""))
+        out.setdefault("steps", []).append({
+            "step": "faq_suggest", "title": "База разъяснений", "status": "warn",
+            "detail": f"Есть разъяснение на похожий вопрос (№{hit['id']}, похожесть {hit['similarity']:.2f}"
+                      + (f", реранкер {hit['rerank']:.2f}" if hit.get("rerank") is not None else "")
+                      + "), но уверенности нет: показано как подсказка", "ms": None})
+
+    def _partial(self, q: str, out: dict, sess: dict) -> None:
+        """Пункты отвечают только на часть вопроса: подтверждённая часть остаётся в ответе с цитатами, остальное
+        берём из базы разъяснений (если эксперт уже отвечал на такое) или передаём в службу качества."""
+        parts = out.pop("not_covered", None) or []
+        if not parts:
+            return
+        if out.get("escalation") or out.get("conflict"):
+            # заявка уже есть (неуверенность, расхождение): вторую не создаём, неполноту показываем
+            shown = " ".join(f"«{p}»" for p in parts)
+            out["notice"] = ((out.get("notice") or "").rstrip() + "\n" if out.get("notice") else "") + \
+                f"Ответ неполный: часть вопроса {shown} в регламентах не найдена."
+            out.setdefault("steps", []).append({
+                "step": "coverage", "title": "Покрыты ли все части вопроса", "status": "warn",
+                "detail": "Ответ неполный: нет ответа на " + "; ".join(parts), "ms": None})
+            return
+        if out["mode"] not in ("confident", "uncertain"):
+            return
+        s = self.settings
+        div = sess.get("division") or ""
+        div = div if div != UNKNOWN else ""
+        remaining, extra = [], []
+        for part in parts:
+            hit = self.faq.lookup(part, division=div)
+            if hit and not hit.get("suggest"):
+                extra.append(f"По части вопроса «{part}» есть разъяснение службы качества: {hit['answer']}")
+            else:
+                remaining.append(part)
+        if extra:
+            out["text"] = out["text"].rstrip() + "\n\n" + "\n".join(extra)
+            out.setdefault("steps", []).append({
+                "step": "faq", "title": "База разъяснений", "status": "ok",
+                "detail": "Для не покрытой регламентами части вопроса найдено разъяснение службы качества", "ms": None})
+        if not remaining:
+            return
+        found = [{"ref": c.ref, "text": c.text, "doc_id": c.doc_id, "doc_title": c.doc_title,
+                  "clause_no": c.clause_no} for c in (out.get("_candidates") or [])[:3]
+                 if c.score >= s.uncertain_threshold]
+        question = remaining[0] if len(remaining) == 1 else "; ".join(remaining)
+        try:
+            esc = self.escalations.create(
+                question, "partial", found, user_email=sess.get("user_email") or "",
+                user_name=sess.get("user_name") or "", division=div,
+                division_name=self.boxes.name(div) if div else "", answer_id=out["answer_id"],
+                session_id=sess.get("session_id") or "", detail=q)
+        except EscalationError as e:
+            log.warning("эскалация части вопроса не создана: %s", e)
+            return
+        out["escalation"] = esc
+        shown = " ".join(f"«{p}»" for p in remaining)
+        out["notice"] = (f"Ответ неполный. Ниже то, что подтверждено регламентом. Часть вопроса {shown} в регламентах "
+                         f"не найдена, я передала её в службу качества ({esc['to']}), вы в копии ({esc['cc']}). "
+                         f"Номер заявки: ГН-{esc['id']}.")
+        out.setdefault("steps", []).append({
+            "step": "escalate", "title": "Запрос в службу качества (часть вопроса)", "status": "warn",
+            "detail": ("Письмо отправлено" if esc["delivery"] == "smtp" else "Письмо сохранено в исходящих (SMTP не "
+                       "настроен)") + f": {esc['to']}, копия {esc['cc']}"
+                      + (" (повтор, новое письмо не создано)" if esc.get("duplicate") else ""), "ms": None})
+
     # --- общее --------------------------------------------------------------------------
     def _base(self, q: str, mode: str, text: str, t0: float) -> dict:
         return {"answer_id": uuid.uuid4().hex, "question": q, "mode": mode, "text": text, "score": 0.0, "boxes": [],
@@ -363,6 +518,13 @@ class Assistant:
                 c["link"] = f"/doc/{c['doc_id']}?p={c['point_id']}"
         out["can_simplify"] = can_simplify(out)
         out["investigation"] = investigation.build(out, cands, self.settings)
+        if sess.get("session_id") and outcome not in ("refused", "offtopic", "clarify"):
+            body = out.get("text") or ""
+            if out.get("sections"):
+                body = " ".join(x.get("text") or "" for x in out["sections"])
+            sess["last_question"] = (out.get("question") or "")[:400]
+            sess["last_answer"] = " ".join(body.split())[:400]
+            sess["last_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
         self.save_session(sess)
         if record:
             self._record(out, cands, sess, outcome)

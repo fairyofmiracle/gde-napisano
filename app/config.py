@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     # Адреса внутренних клиентов (например, контейнер Telegram-бота), у которых свои лимиты на пользователя.
     # Для них действует RATE_LIMIT_TRUSTED_PER_MINUTE вместо RATE_LIMIT_PER_MINUTE.
     trusted_client_ips: str = ""
+    # ключ веб-сессии в httpOnly cookie: auto — Secure только по HTTPS, on — всегда, off — никогда
+    session_cookie_secure: str = "auto"
+    session_cookie_days: int = 365
+    notify_rate_limit_per_minute: int = 300
     rate_limit_trusted_per_minute: int = 300
 
     # Модели
@@ -48,13 +52,16 @@ class Settings(BaseSettings):
     reranker_max_length: int = 512
     rerank_cache_size: int = 4096  # пар «вопрос — пункт» в памяти; 0 — без кэша
     rerank_batch_size: int = 4
+    # int8-квантование реранкера (int8 — первичная оценка, fp32 — пункты в зоне решений). Выключено:
+    # на 7.12 даёт медиану 9.0 с вместо 9.6, но каверзный D01b падает в холодных прогонах (45/46)
+    reranker_quantize: bool = False
     query_cache_size: int = 512  # эмбеддингов вопросов в памяти
     model_device: str = "cpu"
 
     # Поиск
     vector_top_k: int = 30
     bm25_top_k: int = 30
-    rerank_top_n: int = 12
+    rerank_top_n: int = 8  # 6 проверено 7.12: быстрее на ~20%, но теряет уточнение подразделения (автотест C05)
     conflict_check: bool = True  # отдельная проверка противоречий между пунктами одного документа
     answer_contexts: int = 3  # сколько пунктов отдавать модели для ответа
     answer_ctx_chars: int = 900  # длина одного пункта в запросе к модели, 0 = без ограничения
@@ -88,6 +95,13 @@ class Settings(BaseSettings):
     # Агент: переформулировка вопроса при низкой уверенности и повторный поиск
     agent_rewrite: bool = True
     agent_max_rewrites: int = 1  # 0..2
+    # повторный поиск по переформулировке дешевле основного: реранкер на CPU стоит ~0.6 с на пару
+    rewrite_rerank_top_n: int = 5  # пар на один повторный поиск (0 — как в основном)
+    rewrite_max_queries: int = 2  # формулировок за круг для обычного вопроса (составной разбирается целиком)
+    # предварительные пункты (e5+BM25) уходят в потоковый ответ до реранкера; True/False и сколько показать
+    preview_candidates: bool = True
+    preview_count: int = 3
+    rewrite_early_exit: bool = True  # обычный вопрос: после уверенной находки остальные формулировки не нужны
     agent_rewrite_use_llm: bool = True  # False = только правила (без обращения к модели)
     # Переформулировка моделью только если лучшая оценка не ниже этого порога (или вопрос короткий / с местоимениями).
     # На тестовых вопросах кейса модель помогала только из «серой зоны» (0,34 → 0,72); ниже 0,2 не помогла ни разу.
@@ -188,6 +202,23 @@ class Settings(BaseSettings):
     faq_similarity: float = 0.93
     faq_similarity_soft: float = 0.85
     faq_min_overlap: float = 0.4
+    # перефразированный вопрос: если вектор не ниже floor, решает реранкер на паре вопросов (порог accept)
+    faq_rerank_floor: float = 0.80
+    faq_rerank_accept: float = 0.60
+    # подсказка «на похожий вопрос уже отвечали»: нижняя граница (вектор не ниже suggest_similarity и реранкер
+    # не ниже suggest_rerank, но ниже accept). Ответ в таком случае не выдаётся как точный.
+    faq_suggest_similarity: float = 0.80
+    faq_suggest_rerank: float = 0.30
+    # сколько перефразировок вопроса создавать при сохранении разъяснения (0 = не создавать)
+    faq_paraphrases: int = 8
+    # ответ эксперта закрывает и надёжно совпавшие открытые заявки; пограничные показываются эксперту
+    similar_autoclose: bool = True
+    similar_max_open: int = 300
+    # фильтр перефразировок перед сохранением: вектор не ниже min_sim к исходному вопросу и реранкер не ниже min_rerank
+    faq_variant_min_sim: float = 0.86
+    faq_variant_min_rerank: float = 0.70
+    # словарь синонимов предметной области (путь от папки приложения; пусто = без словаря)
+    synonyms_file: Path | None = Path("./data/synonyms.txt")
     # Сколько повторов одного вопроса — сигнал «пересмотреть регламент»
     review_repeat_threshold: int = 3
 

@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 
 import numpy as np
 
+from app import progress
 from app.boxes import GENERAL_BOX, Route
 from app.index.indexer import search_text
 from app.parsing import format_ref
@@ -49,6 +50,13 @@ class Candidate:
         return d
 
 
+def _preview_text(text: str, limit: int = 180) -> str:
+    text = " ".join((text or "").split())
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0] + " …"
+
+
 @dataclass
 class SearchResult:
     question: str
@@ -76,10 +84,11 @@ class Searcher:
         self.memory = memory
         self.llm = llm
         # Реранкер тяжёлый (секунды на CPU): параллельные реранки только замедляют друг друга
+        self.synonyms = None  # словарь синонимов (app/synonyms.py): расширяет запрос только для поиска по словам
         self._rerank_slots = threading.BoundedSemaphore(max(1, getattr(settings, "llm_max_concurrency", 2)))
 
     def search(self, question: str, boxes: list[str] | None = None, strict: bool = False,
-               route: bool = True) -> SearchResult:
+               route: bool = True, top_n: int | None = None) -> SearchResult:
         """strict=True — искать только в заданных ящичках (подразделение выбрано), без расширения на все;
         route=False — не угадывать направление, искать по всем документам."""
         stats = {"vector": 0, "bm25": 0, "fused": 0, "reranked": 0, "memory_adjusted": 0,
@@ -95,10 +104,10 @@ class Searcher:
             route = self.boxes.route(question, q_vec, self.embedder, self.settings, self.llm)
         stats["route_ms"] = int((time.perf_counter() - t) * 1000)
         adjustments = self.memory.adjustments(q_vec)
-        cands = self._retrieve(question, q_vec, route.boxes, adjustments, stats)
+        cands = self._retrieve(question, q_vec, route.boxes, adjustments, stats, top_n)
         searched_all = not route.boxes
         if route.boxes and not strict and (not cands or cands[0].score < self.settings.box_fallback_threshold):
-            more = self._retrieve(question, q_vec, None, adjustments, stats)
+            more = self._retrieve(question, q_vec, None, adjustments, stats, top_n)
             by_id = {c.point_id: c for c in cands}
             for c in more:
                 by_id.setdefault(c.point_id, c)
@@ -108,20 +117,21 @@ class Searcher:
         return SearchResult(question, q_vec, route, cands, searched_all, stats)
 
     def _retrieve(self, question: str, q_vec: np.ndarray, boxes: list[str] | None, adjustments,
-                  stats: dict | None = None) -> list[Candidate]:
+                  stats: dict | None = None, top_n: int | None = None) -> list[Candidate]:
         s = self.settings
         stats = stats if stats is not None else {}
         t = time.perf_counter()
         flt = (list(boxes) + [GENERAL_BOX]) if boxes else None
         vec_hits = self.store.search(q_vec, s.vector_top_k, flt)
-        bm_hits = self.bm25.search(question, s.bm25_top_k, flt)
+        extra = self.synonyms.bm25_extra(question) if self.synonyms is not None else ""
+        bm_hits = self.bm25.search(f"{question} {extra}" if extra else question, s.bm25_top_k, flt)
         stats["vector"] = stats.get("vector", 0) + len(vec_hits)
         stats["bm25"] = stats.get("bm25", 0) + len(bm_hits)
         fused: dict[str, float] = {}
         for hits in (vec_hits, bm_hits):
             for rank, (pid, _) in enumerate(hits):
                 fused[pid] = fused.get(pid, 0.0) + 1.0 / (s.rrf_k + rank + 1)
-        ids = [pid for pid, _ in sorted(fused.items(), key=lambda x: -x[1])[: s.rerank_top_n]]
+        ids = [pid for pid, _ in sorted(fused.items(), key=lambda x: -x[1])[: (top_n or s.rerank_top_n)]]
 
         # пункты, подтверждённые в похожих вопросах, проверяем всегда — даже если поиск их не поднял
         confirmed = [k for k, a in adjustments.items() if a.net > 0]
@@ -136,6 +146,7 @@ class Searcher:
         stats["retrieve_ms"] = stats.get("retrieve_ms", 0) + int((time.perf_counter() - t) * 1000)
         if not cands:
             return []
+        self._emit_preview(question, ids, cands)
         t = time.perf_counter()
         with self._rerank_slots:
             scores = self.reranker.score(
@@ -150,6 +161,31 @@ class Searcher:
             c.score = self.memory.apply(c.rerank_score, adj)
         cands.sort(key=lambda c: -c.score)
         return cands
+
+    def _emit_preview(self, question: str, ids: list[str], cands: list[Candidate]) -> None:
+        """Лучшие пункты по e5+BM25 уходят в потоковый ответ до реранкера (он занимает секунды).
+        Это ещё не проверенные пункты: в событии нет оценки. Если все оценки уже в кэше реранкера
+        (повтор вопроса), реранк мгновенный и предварительные пункты не нужны."""
+        if not progress.active() or not getattr(self.settings, "preview_candidates", True):
+            return
+        n = int(getattr(self.settings, "preview_count", 3) or 0)
+        if n <= 0:
+            return
+        by_id = {c.point_id: c for c in cands}
+        top = [by_id[i] for i in ids if i in by_id][:n]
+        if not top:
+            return
+        cache = getattr(self.reranker, "cache", None)
+        if cache is not None:
+            try:
+                texts = [search_text(c.doc_title, c.section, c.clause_no, c.text, c.kind) for c in top]
+                if all(cache.get((question, x)) is not None for x in texts):
+                    return
+            except Exception:
+                pass
+        items = [{"ref": c.ref, "doc_id": c.doc_id, "doc_title": c.doc_title, "clause_no": c.clause_no,
+                  "point_id": c.point_id, "page": c.page, "quote": _preview_text(c.text)} for c in top]
+        progress.emit_once("candidates", items=items)
 
     def _load(self, ids: list[str]) -> list[Candidate]:
         if not ids:
