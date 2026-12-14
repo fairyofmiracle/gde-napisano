@@ -165,7 +165,8 @@ def test_bot_brief_three_lines():
     assert lines[2].startswith("Сверка: Всё сходится")
     assert lines[3] == "Вердикт: Ответ найден, уверенность высокая"
     full = format_answer({**out, "text": "Ответ [1].", "investigation": inv})
-    assert full.endswith(text)
+    assert "Ответ [1]." in full
+    assert "Ход работы" not in full
     assert investigation_brief(None) == ""
 
 

@@ -13,7 +13,7 @@ import pytest
 
 from bot.api import ApiError, DocagentClient, RateLimited
 from bot.audio import SAMPLE_RATE, AudioError, convert_to_wav, read_wav, split_on_pauses, wav_duration, write_wav
-from bot.formatting import format_answer, split_message
+from bot.formatting import format_answer, split_message, to_telegram_html, to_telegram_plain
 from bot.limiter import UserRateLimiter
 from bot.service import BotService
 from bot.settings import BotSettings
@@ -214,6 +214,59 @@ def test_format_refused_is_plain_refusal():
     assert all(ord(ch) < 0x2190 or ch in "«»…" for ch in text)
 
 
+
+
+def test_format_answer_omits_investigation():
+    text = format_answer({
+        **CONFIDENT,
+        "investigation": {
+            "evidence": {"summary": "Отобрано для проверки: 8, в ответе: 1",
+                         "items": [{"clause_no": "1.4", "role": "cited"}]},
+            "check": {"summary": "Всё сходится: порог уверенности, цитата"},
+            "verdict": {"title": "Ответ найден", "confidence_label": "высокая"},
+        },
+    })
+    assert "Ход работы" not in text
+    assert "Улики" not in text and "Вердикт" not in text
+    assert text.startswith("Отпуск составляет 28")
+    assert "Источники:" in text
+
+
+def test_markdown_to_telegram_html_and_plain():
+    src = "# Итог\n\nЭто **важно** и код `п. 1.4`.\n\n- первый\n- второй\n\n1. пункт\n2. ещё\n\nСравнение A < B."
+    html = to_telegram_html(src)
+    assert "<b>Итог</b>" in html
+    assert "<b>важно</b>" in html
+    assert "<code>п. 1.4</code>" in html
+    assert "• первый" in html and "• второй" in html
+    assert "• пункт" in html and "• ещё" in html
+    assert "**" not in html and "`" not in html
+    assert "# " not in html
+    assert "A &lt; B." in html
+    plain = to_telegram_plain(src)
+    assert "Итог" in plain and "**" not in plain and "`" not in plain and "# " not in plain
+    assert "важно" in plain and "п. 1.4" in plain
+    assert "• первый" in plain and "• пункт" in plain
+    assert "A < B." in plain
+    assert to_telegram_html("без разметки") == "без разметки"
+
+
+def test_send_telegram_falls_back_to_plain_on_parse_error():
+    from bot.__main__ import send_telegram
+
+    sent: list[tuple[str, dict]] = []
+
+    async def fail_html(text, **kwargs):
+        sent.append((text, kwargs))
+        if kwargs.get("parse_mode") == "HTML":
+            raise RuntimeError("can't parse entities")
+        return "ok"
+
+    assert asyncio.run(send_telegram(fail_html, "это **важно** и `код`")) == "ok"
+    assert sent[0][1].get("parse_mode") == "HTML" and "<b>важно</b>" in sent[0][0]
+    assert "parse_mode" not in sent[1][1] and sent[1][0] == "это важно и код"
+
+
 def test_split_message_respects_limit_and_loses_nothing():
     para = "слово " * 200
     text = "\n\n".join([para.strip()] * 8)
@@ -349,13 +402,17 @@ def test_voice_transcript_goes_through_profanity_filter(services_factory):
 
     recognized = "это пиздец, где регламент отпуска"
     posted: list[str] = []
-    with TestClient(create_app(services=services_factory(llm=NoCallLLM()))) as client:
+    token = "bot-admin-token-for-tests-123"  # сессии tg-… доступны только боту (токен или эта же машина)
+    with TestClient(create_app(services=services_factory(llm=NoCallLLM(), admin_token=token))) as client:
         def handler(request: httpx.Request) -> httpx.Response:
             posted.append(request.content.decode())
-            r = client.post("/api/chat", content=request.content, headers={"content-type": "application/json"})
+            r = client.post("/api/chat", content=request.content,
+                            headers={"content-type": "application/json",
+                                     "x-admin-token": request.headers.get("x-admin-token", "")})
             return httpx.Response(r.status_code, json=r.json(), headers=dict(r.headers))
 
-        svc = BotService(make_settings(), DocagentClient("http://app", transport=httpx.MockTransport(handler)),
+        svc = BotService(make_settings(), DocagentClient("http://app", transport=httpx.MockTransport(handler),
+                                                         admin_token=token),
                          FakeTranscriber(recognized))
         out, reply = collector()
         asyncio.run(svc.handle_voice(1, 2, 5000, downloader(1.0), reply))
